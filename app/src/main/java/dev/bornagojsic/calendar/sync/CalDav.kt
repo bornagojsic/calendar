@@ -240,10 +240,13 @@ class CalDavSync(private val account: Account, private val provider: ContentProv
         missing.toList().chunked(50).forEach { names ->
             dav.multiget(names.map { member(url, it) }).responses().collect { r ->
                 val ics = r[CalendarData::class.java]?.iCalendar
-                if (r.isSuccess() && ics != null) {
+                if (r.isSuccess() && ics != null) try {
                     store(calendarId, r.hrefName(), r[GetETag::class.java]?.eTag, ics)
                     missing -= r.hrefName()
-                }
+                } catch (e: Exception) {
+                    // One event the provider rejects mustn't stop the rest of the calendar; it's retried next sync.
+                    android.util.Log.w("CalDavSync", "Couldn't store ${r.hrefName()}", e)
+                } else android.util.Log.w("CalDavSync", "No data for ${r.hrefName()}: ${r.status}")
             }
         }
         if (complete && missing.isEmpty()) provider.update(
@@ -393,8 +396,9 @@ class CalDavSync(private val account: Account, private val provider: ContentProv
      * [force], a series with local changes is left alone: the next push uploads them, or gets a 412 and forces this.
      */
     private fun store(calendarId: Long, name: String, etag: String?, ics: String, force: Boolean = false) {
-        // shortcut: resources ical4j can't parse are skipped, so one bad event doesn't stop the sync. Log them if it matters.
-        val rows = runCatching { parseEvents(ics) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return
+        // Throws on a resource ical4j can't parse; the caller logs it and leaves it missing so it's retried.
+        val rows = parseEvents(ics)
+        if (rows.isEmpty()) return
         val existing = provider.query(
             eventsUri, arrayOf(Events._ID),
             "${Events.CALENDAR_ID} = ? AND ${Events._SYNC_ID} = ? AND ${Events.ORIGINAL_ID} IS NULL", arrayOf("$calendarId", name), null,
