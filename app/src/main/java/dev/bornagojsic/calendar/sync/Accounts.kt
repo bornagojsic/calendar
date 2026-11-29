@@ -6,6 +6,11 @@ import android.accounts.AccountAuthenticatorResponse
 import android.accounts.AccountManager
 import android.accounts.OnAccountsUpdateListener
 import android.app.Service
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
 import android.content.AbstractThreadedSyncAdapter
 import android.content.ContentProviderClient
 import android.content.ContentResolver
@@ -61,7 +66,7 @@ class CalDavAccounts(private val context: Context) {
         require(manager.addAccountExplicitly(account, password, data)) { "${account.name} is already added" }
         ContentResolver.setIsSyncable(account, CalendarContract.AUTHORITY, 1)
         ContentResolver.setSyncAutomatically(account, CalendarContract.AUTHORITY, true)
-        ContentResolver.addPeriodicSync(account, CalendarContract.AUTHORITY, Bundle.EMPTY, syncMinutes * 60L)
+        schedule(syncMinutes)
         sync(account)
     }
 
@@ -75,15 +80,28 @@ class CalDavAccounts(private val context: Context) {
             .appendQueryParameter(Calendars.ACCOUNT_TYPE, account.type)
             .build()
         context.contentResolver.delete(uri, "${Calendars.ACCOUNT_NAME} = ? AND ${Calendars.ACCOUNT_TYPE} = ?", arrayOf(account.name, account.type))
+        if (mine().isEmpty()) jobs.cancel(SYNC_JOB)
     }
 
-    fun setSyncMinutes(minutes: Int) = mine().forEach {
-        ContentResolver.addPeriodicSync(it, CalendarContract.AUTHORITY, Bundle.EMPTY, minutes * 60L)
+    /**
+     * Syncs every [minutes] through [SyncJob] instead of Android's periodic sync, which never runs while the phone's
+     * auto-sync switch is off. Leaves an identical job alone so opening the app doesn't restart its timer.
+     */
+    fun schedule(minutes: Int) {
+        if (mine().isEmpty()) return
+        val scheduled = jobs.getPendingJob(SYNC_JOB)?.intervalMillis == minutes * 60_000L || jobs.schedule(
+            JobInfo.Builder(SYNC_JOB, ComponentName(context, SyncJob::class.java))
+                .setPeriodic(minutes * 60_000L)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true)
+                .build(),
+        ) == JobScheduler.RESULT_SUCCESS
+        // Accounts added before this job existed still have a framework periodic sync; it would sync twice.
+        if (scheduled) mine().forEach { ContentResolver.removePeriodicSync(it, CalendarContract.AUTHORITY, Bundle.EMPTY) }
     }
 
-    /** Uploads local edits right away instead of waiting for the next periodic sync. */
-    // Manual, like pull-to-refresh: a plain upload sync waits out backoff and is dropped when auto-sync is off (MIUI).
-    fun upload() = mine().forEach { sync(it) }
+    /** Syncs the app's accounts now; manual, so it skips backoff and runs with auto-sync off (MIUI). */
+    fun syncNow() = mine().forEach { sync(it) }
 
     /** Syncs every calendar account on the phone (DAVx5 and Google too) and returns once it's done, or after a minute. */
     suspend fun refresh() {
@@ -99,6 +117,8 @@ class CalDavAccounts(private val context: Context) {
             if (withTimeoutOrNull(5_000) { active.first { it } } != null) active.first { !it }
         }
     }
+
+    private val jobs = context.getSystemService(JobScheduler::class.java)
 
     private fun mine() = manager.getAccountsByType(ACCOUNT_TYPE).toList()
 
@@ -130,6 +150,17 @@ class SyncAdapter(context: Context) : AbstractThreadedSyncAdapter(context, false
             result.stats.numIoExceptions++
         }
     }
+}
+
+private const val SYNC_JOB = 1
+
+/** The periodic sync [CalDavAccounts.schedule] sets up; it only asks Android to run [SyncAdapter]. */
+class SyncJob : JobService() {
+    override fun onStartJob(params: JobParameters?): Boolean {
+        CalDavAccounts(this).syncNow()
+        return false
+    }
+    override fun onStopJob(params: JobParameters?) = false
 }
 
 class SyncService : Service() {
