@@ -246,6 +246,7 @@ class CalDavSync(private val account: Account, private val provider: ContentProv
                 } catch (e: Exception) {
                     // One event the provider rejects mustn't stop the rest of the calendar; it's retried next sync.
                     android.util.Log.w("CalDavSync", "Couldn't store ${r.hrefName()}", e)
+                    failedUploads++
                 } else android.util.Log.w("CalDavSync", "No data for ${r.hrefName()}: ${r.status}")
             }
         }
