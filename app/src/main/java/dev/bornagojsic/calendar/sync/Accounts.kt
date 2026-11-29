@@ -82,7 +82,8 @@ class CalDavAccounts(private val context: Context) {
     }
 
     /** Uploads local edits right away instead of waiting for the next periodic sync. */
-    fun upload() = mine().forEach { sync(it, ContentResolver.SYNC_EXTRAS_UPLOAD) }
+    // Manual, like pull-to-refresh: a plain upload sync waits out backoff and is dropped when auto-sync is off (MIUI).
+    fun upload() = mine().forEach { sync(it) }
 
     /** Syncs every calendar account on the phone (DAVx5 and Google too) and returns once it's done, or after a minute. */
     suspend fun refresh() {
