@@ -98,7 +98,7 @@ private fun row(e: VEvent, floating: ZoneId, master: Boolean): EventRow {
     val begin = instant(start, floating)
     val end = e.getProperty<DtEnd<Temporal>>(Property.DTEND).getOrNull()?.date?.let { instant(it, floating) }
         ?: e.getProperty<net.fortuna.ical4j.model.property.Duration>(Property.DURATION).getOrNull()?.duration
-            ?.let { runCatching { instant(start.plus(it), floating) }.getOrElse { _ -> begin.plus(Duration.from(it)) } }
+            ?.let { runCatching { instant(start.plus(it), floating) }.getOrElse { _ -> begin.plus(it.toDuration()) } }
         ?: if (allDay) begin.plus(Duration.ofDays(1)) else begin
     val rrule = e.text(Property.RRULE).takeIf { master }
     val exrule = e.text(Property.EXRULE).takeIf { master }
@@ -164,8 +164,11 @@ private fun minutes(alarm: VAlarm): Int? {
     // shortcut: absolute and end-relative triggers are dropped, since Reminders only hold minutes before start.
     val trigger = alarm.getProperty<Trigger>(Property.TRIGGER).getOrNull() ?: return null
     if (trigger.isAbsolute || trigger.getParameter<Related>(Parameter.RELATED).getOrNull() == Related.END) return null
-    return (-Duration.from(trigger.duration).toMinutes()).toInt().takeIf { it >= 0 }
+    return (-(trigger.duration ?: return null).toDuration().toMinutes()).toInt().takeIf { it >= 0 }
 }
+
+/** ical4j gives day and week amounts (`-P1D`, `P1W`) as a Period, which Duration.from rejects. */
+private fun TemporalAmount.toDuration(): Duration = if (this is Period) Duration.ofDays(days.toLong()) else Duration.from(this)
 
 /** EXDATE/RDATE lists in the provider's form: comma-separated UTC date-times, or dates for all-day events. */
 private fun dates(props: List<Property>, floating: ZoneId, allDay: Boolean): String? =

@@ -94,6 +94,36 @@ class ICalTest {
     }
 
     @Test
+    fun dayBasedTriggerAndDuration() {
+        val ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VEVENT
+            UID:exam
+            DTSTAMP:20261101T000000Z
+            DTSTART;TZID=Europe/Zagreb:20261202T090000
+            DURATION:P1D
+            SUMMARY:Exam
+            BEGIN:VALARM
+            ACTION:DISPLAY
+            DESCRIPTION:Exam
+            TRIGGER:-P1D
+            END:VALARM
+            BEGIN:VALARM
+            ACTION:DISPLAY
+            DESCRIPTION:Exam
+            TRIGGER:-P1W
+            END:VALARM
+            END:VEVENT
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+        val row = parseEvents(ics).single()
+        assertEquals(listOf(1440, 10080), row.reminders.sorted())
+        assertEquals(millis(2026, 12, 3, 9), row[Events.DTEND])
+    }
+
+    @Test
     fun allDayEventsAreUtcMidnights() {
         val ics = """
             BEGIN:VCALENDAR
