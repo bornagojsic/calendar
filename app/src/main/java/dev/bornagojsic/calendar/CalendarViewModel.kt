@@ -22,6 +22,7 @@ import dev.bornagojsic.calendar.domain.Prefs
 import dev.bornagojsic.calendar.domain.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
@@ -141,7 +142,12 @@ class CalendarViewModel(
 
     fun setSyncMinutes(minutes: Int) {
         viewModelScope.launch { settings.edit { it[SYNC_MINUTES] = minutes } }
-        caldav.setSyncMinutes(minutes)
+        caldav.schedule(minutes)
+    }
+
+    init {
+        // Sets up the periodic sync for accounts added before it moved to JobScheduler; a no-op once it's there.
+        viewModelScope.launch { caldav.schedule(prefs.filterNotNull().first().syncMinutes) }
     }
 
     /** The app's own CalDAV accounts. */
@@ -332,7 +338,7 @@ class CalendarViewModel(
         viewModelScope.launch {
             try {
                 block()
-                caldav.upload()
+                caldav.syncNow()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

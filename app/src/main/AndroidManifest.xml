@@ -6,9 +6,13 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Built-in CalDAV sync: network, and its own account type with a calendar sync adapter. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The periodic sync job waits for a network. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.READ_SYNC_SETTINGS" />
     <uses-permission android:name="android.permission.WRITE_SYNC_SETTINGS" />
     <uses-permission android:name="android.permission.READ_SYNC_STATS" />
+    <!-- Keeps the periodic sync job across reboots. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Exact snooze alarms: auto-granted on 31-32; USE_EXACT_ALARM covers calendar apps from 33. -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
@@ -61,5 +65,9 @@
                 android:name="android.content.SyncAdapter"
                 android:resource="@xml/sync_calendar" />
         </service>
+        <service
+            android:name=".sync.SyncJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>
