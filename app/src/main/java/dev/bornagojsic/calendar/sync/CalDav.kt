@@ -13,6 +13,7 @@ import android.provider.CalendarContract.Calendars
 import android.provider.CalendarContract.Events
 import android.provider.CalendarContract.Reminders
 import android.database.Cursor
+import kotlinx.coroutines.CancellationException
 import at.bitfire.dav4jvm.QuotedStringUtils
 import at.bitfire.dav4jvm.ktor.DavCalendar
 import at.bitfire.dav4jvm.ktor.DavResource
@@ -156,7 +157,7 @@ private val EVENT_COLUMNS = arrayOf(
  */
 class CalDavSync(private val account: Account, private val provider: ContentProviderClient, private val client: HttpClient) {
 
-    /** Series whose upload failed in this run; they stay dirty and go up on the next sync. */
+    /** Series uploads and whole calendars that failed in this run; they are retried on the next sync. */
     var failedUploads = 0
         private set
 
@@ -203,7 +204,14 @@ class CalDavSync(private val account: Account, private val provider: ContentProv
                 }
                 ContentUris.parseId(provider.insert(calendarsUri, values)!!)
             }
-            syncEvents(id, cal.url, known?.second)
+            try {
+                syncEvents(id, cal.url, known?.second)
+            } catch (e: Exception) {
+                if (e is UnauthorizedException || e is OriginRefusedException || e is CancellationException) throw e
+                // One bad calendar shouldn't hold back the others; Android retries the sync.
+                android.util.Log.w("CalDavSync", "Sync of calendar ${cal.url} failed", e)
+                failedUploads++
+            }
         }
     }
 
