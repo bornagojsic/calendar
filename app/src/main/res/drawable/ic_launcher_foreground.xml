@@ -5,23 +5,19 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Header band in the accent color. -->
+    <!-- Solid page; the body is cut out (not painted) so the themed monochrome icon keeps it. -->
     <path
-        android:fillColor="#346BF1"
-        android:pathData="M36,34h36a6,6 0,0 1,6 6v6h-48v-6a6,6 0,0 1,6 -6z" />
-    <!-- Page outline. -->
-    <path
-        android:strokeColor="#E8E8EA"
-        android:strokeWidth="3"
-        android:pathData="M36,34h36a6,6 0,0 1,6 6v34a6,6 0,0 1,-6 6h-36a6,6 0,0 1,-6 -6v-34a6,6 0,0 1,6 -6z" />
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M37,32h34a6,6 0,0 1,6 6v34a6,6 0,0 1,-6 6h-34a6,6 0,0 1,-6 -6v-34a6,6 0,0 1,6 -6zM39,49h30a2,2 0,0 1,2 2v20a2,2 0,0 1,-2 2h-30a2,2 0,0 1,-2 -2v-20a2,2 0,0 1,2 -2z" />
     <!-- Binder rings. -->
     <path
-        android:strokeColor="#E8E8EA"
-        android:strokeWidth="3"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
         android:strokeLineCap="round"
-        android:pathData="M43,29v9M65,29v9" />
-    <!-- Today marker. -->
+        android:pathData="M41,29v6M67,29v6" />
+    <!-- Day dots, two rows of three. -->
     <path
-        android:fillColor="#346BF1"
-        android:pathData="M57,59h9a2,2 0,0 1,2 2v9a2,2 0,0 1,-2 2h-9a2,2 0,0 1,-2 -2v-9a2,2 0,0 1,2 -2z" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,56a3,3 0,1 1,6 0a3,3 0,1 1,-6 0zM51,56a3,3 0,1 1,6 0a3,3 0,1 1,-6 0zM60,56a3,3 0,1 1,6 0a3,3 0,1 1,-6 0zM42,66a3,3 0,1 1,6 0a3,3 0,1 1,-6 0zM51,66a3,3 0,1 1,6 0a3,3 0,1 1,-6 0zM60,66a3,3 0,1 1,6 0a3,3 0,1 1,-6 0z" />
 </vector>
