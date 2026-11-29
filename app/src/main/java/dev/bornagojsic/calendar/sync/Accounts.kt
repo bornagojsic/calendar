@@ -89,16 +89,15 @@ class CalDavAccounts(private val context: Context) {
      */
     fun schedule(minutes: Int) {
         if (mine().isEmpty()) return
-        // Accounts added before this job existed still have a framework periodic sync; it would sync twice.
-        mine().forEach { ContentResolver.removePeriodicSync(it, CalendarContract.AUTHORITY, Bundle.EMPTY) }
-        if (jobs.getPendingJob(SYNC_JOB)?.intervalMillis == minutes * 60_000L) return
-        jobs.schedule(
+        val scheduled = jobs.getPendingJob(SYNC_JOB)?.intervalMillis == minutes * 60_000L || jobs.schedule(
             JobInfo.Builder(SYNC_JOB, ComponentName(context, SyncJob::class.java))
                 .setPeriodic(minutes * 60_000L)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .setPersisted(true)
                 .build(),
-        )
+        ) == JobScheduler.RESULT_SUCCESS
+        // Accounts added before this job existed still have a framework periodic sync; it would sync twice.
+        if (scheduled) mine().forEach { ContentResolver.removePeriodicSync(it, CalendarContract.AUTHORITY, Bundle.EMPTY) }
     }
 
     /** Syncs the app's accounts now; manual, so it skips backoff and runs with auto-sync off (MIUI). */
