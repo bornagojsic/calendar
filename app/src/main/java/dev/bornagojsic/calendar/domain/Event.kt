@@ -108,6 +108,19 @@ fun layoutBars(events: List<Event>, days: List<LocalDate>, zone: ZoneId): List<B
     }
 }
 
+/** Height of an hour outside the full window, as a share of a full hour. */
+const val SHORT_HOUR = 0.75f
+
+/** Top of time [h] (hours since midnight) in the time grid, in full-hour heights; hours outside [full] are [SHORT_HOUR] tall. */
+fun hourTop(h: Float, full: IntRange): Float {
+    val whole = h.toInt().coerceIn(0, 24)
+    fun height(i: Int) = if (i in full) 1f else SHORT_HOUR
+    return (0 until whole).sumOf { height(it).toDouble() }.toFloat() + (h - whole) * height(whole)
+}
+
+/** The hour at [top] (in full-hour heights, see [hourTop]), 0 to 23. */
+fun hourAt(top: Float, full: IntRange): Int = (1..24).firstOrNull { hourTop(it.toFloat(), full) > top }?.minus(1) ?: 23
+
 /** [first] is the week's first day: the user's setting, or the locale's (see `Prefs`). */
 fun weekStart(date: LocalDate, first: DayOfWeek): LocalDate = date.with(TemporalAdjusters.previousOrSame(first))
 
@@ -124,6 +137,8 @@ data class Prefs(
     val hiddenAccounts: Set<String> = emptySet(),
     /** Sync interval of the app's own CalDAV accounts. */
     val syncMinutes: Int = 15,
+    /** Hours shown at full height in the Day, 3-day and Week views; the rest are [SHORT_HOUR] tall. */
+    val fullHours: IntRange = 6 until 21,
 ) {
     fun firstDayOfWeek(locale: Locale = Locale.getDefault()): DayOfWeek = weekStart ?: WeekFields.of(locale).firstDayOfWeek
 

@@ -60,6 +60,7 @@ private val SYNC_MINUTES = intPreferencesKey("sync_minutes")
 private val TIMED_REMINDERS = stringPreferencesKey("timed_reminders")
 private val ALL_DAY_REMINDERS = stringPreferencesKey("all_day_reminders")
 private val EVENT_MINUTES = intPreferencesKey("event_minutes")
+private val FULL_HOURS = stringPreferencesKey("full_hours")
 private val HIDDEN_ACCOUNTS = stringSetPreferencesKey("hidden_accounts")
 
 /** Read by the reminder notification too. */
@@ -111,6 +112,9 @@ class CalendarViewModel(
                 eventMinutes = p[EVENT_MINUTES] ?: Prefs().eventMinutes,
                 snoozeMinutes = p[SNOOZE_MINUTES] ?: Prefs().snoozeMinutes,
                 hiddenAccounts = p[HIDDEN_ACCOUNTS].orEmpty(),
+                // Stored as "start-end", end exclusive.
+                fullHours = p[FULL_HOURS]?.split('-')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 2 }
+                    ?.let { (a, b) -> a until b } ?: Prefs().fullHours,
             )
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -134,6 +138,10 @@ class CalendarViewModel(
 
     fun setSnoozeMinutes(minutes: Int) {
         viewModelScope.launch { settings.edit { it[SNOOZE_MINUTES] = minutes } }
+    }
+
+    fun setFullHours(hours: IntRange) {
+        viewModelScope.launch { settings.edit { it[FULL_HOURS] = "${hours.first}-${hours.last + 1}" } }
     }
 
     fun setAccountHidden(key: String, hidden: Boolean) {

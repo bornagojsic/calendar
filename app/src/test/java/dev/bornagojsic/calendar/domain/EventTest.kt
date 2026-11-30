@@ -95,4 +95,16 @@ class EventTest {
         assertEquals(LocalDate.of(2026, 11, 21), weekStart(day, Prefs(weekStart = DayOfWeek.SATURDAY).firstDayOfWeek(Locale.UK)))
         assertEquals(day, weekStart(day, day.dayOfWeek))
     }
+
+    @Test fun hoursOutsideFullWindowAreShort() {
+        val full = 6 until 21
+        assertEquals(4.5f, hourTop(6f, full), 1e-4f)
+        assertEquals(4.5f + 15f + 3 * 0.75f, hourTop(24f, full), 1e-4f)
+        assertEquals(4.5f + 0.5f, hourTop(6.5f, full), 1e-4f)
+        assertEquals(0.375f, hourTop(0.5f, full), 1e-4f)
+        assertEquals(5, hourAt(4.4f, full))
+        assertEquals(6, hourAt(4.6f, full))
+        assertEquals(23, hourAt(99f, full))
+        assertEquals(24f, hourTop(24f, 0 until 24), 1e-4f)
+    }
 }

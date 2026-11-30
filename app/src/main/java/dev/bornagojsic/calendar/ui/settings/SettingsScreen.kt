@@ -72,6 +72,7 @@ fun SettingsScreen(
     onDefaultReminders: (allDay: Boolean, List<Int>) -> Unit,
     onEventMinutes: (Int) -> Unit,
     onSnoozeMinutes: (Int) -> Unit,
+    onFullHours: (IntRange) -> Unit,
     /** Keys of every account with calendars on the device; see `CalendarInfo.accountKey`. */
     deviceAccounts: List<String>,
     onAccountHidden: (key: String, hidden: Boolean) -> Unit,
@@ -105,6 +106,14 @@ fun SettingsScreen(
                     prefs.clock24,
                     { when (it) { null -> "Phone default"; false -> "12-hour"; true -> "24-hour" } },
                     onClock24,
+                )
+                HorizontalDivider()
+                Choice(
+                    "Full window",
+                    listOf(0 until 24, 6 until 21, 7 until 22, 8 until 20),
+                    prefs.fullHours,
+                    { if (it == 0 until 24) "All hours" else "${it.first}–${it.last + 1}" },
+                    onFullHours,
                 )
                 HorizontalDivider()
                 Choice("Default event length", listOf(15, 30, 60, 120), prefs.eventMinutes, ::duration, onEventMinutes)
