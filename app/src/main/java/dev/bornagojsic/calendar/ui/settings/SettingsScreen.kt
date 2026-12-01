@@ -72,7 +72,7 @@ fun SettingsScreen(
     onDefaultReminders: (allDay: Boolean, List<Int>) -> Unit,
     onEventMinutes: (Int) -> Unit,
     onSnoozeMinutes: (Int) -> Unit,
-    onFullHours: (IntRange) -> Unit,
+    onFullHours: (IntRange?) -> Unit,
     /** Keys of every account with calendars on the device; see `CalendarInfo.accountKey`. */
     deviceAccounts: List<String>,
     onAccountHidden: (key: String, hidden: Boolean) -> Unit,
@@ -91,7 +91,7 @@ fun SettingsScreen(
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
-            Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+            Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 20.dp)) {
                 Choice(
                     "Week starts on",
                     listOf(null, DayOfWeek.MONDAY, DayOfWeek.SUNDAY, DayOfWeek.SATURDAY),
@@ -108,13 +108,7 @@ fun SettingsScreen(
                     onClock24,
                 )
                 HorizontalDivider()
-                Choice(
-                    "Full window",
-                    listOf(0 until 24, 6 until 21, 7 until 22, 8 until 20),
-                    prefs.fullHours,
-                    { if (it == 0 until 24) "All hours" else "${it.first}–${it.last + 1}" },
-                    onFullHours,
-                )
+                FullWindow(prefs.fullHours, onFullHours)
                 HorizontalDivider()
                 Choice("Default event length", listOf(15, 30, 60, 120), prefs.eventMinutes, ::duration, onEventMinutes)
                 HorizontalDivider()
@@ -175,6 +169,51 @@ private fun DeviceAccounts(accounts: List<String>, hidden: Set<String>, onHidden
             }
             Switch(shown, onCheckedChange = null)
         }
+    }
+}
+
+/** Switch, then From and To hour boxes; a valid pair is saved as soon as it's typed. */
+@Composable
+private fun FullWindow(hours: IntRange?, onChange: (IntRange?) -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(hours != null, role = Role.Switch) { onChange(if (it) Prefs().fullHours else null) }
+            .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 4.dp),
+    ) {
+        Text("Full window", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+        Switch(hours != null, onCheckedChange = null)
+    }
+    if (hours == null) return
+    var from by rememberSaveable { mutableStateOf(hours.first.toString()) }
+    var to by rememberSaveable { mutableStateOf((hours.last + 1).toString()) }
+    val start = from.toIntOrNull()
+    val end = to.toIntOrNull()
+    val error = when {
+        start == null || start !in 0..23 -> "From must be 0 to 23"
+        end == null || end !in 1..24 -> "To must be 1 to 24"
+        start >= end -> "From must be before To"
+        else -> null
+    }
+    fun save(f: String, t: String) {
+        val a = f.toIntOrNull() ?: return
+        val b = t.toIntOrNull() ?: return
+        if (a in 0..23 && b in 1..24 && a < b) onChange(a until b)
+    }
+    val number = KeyboardOptions(keyboardType = KeyboardType.Number)
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
+        OutlinedTextField(
+            from, { from = it.filter(Char::isDigit).take(2); save(from, to) },
+            label = { Text("From") }, singleLine = true, isError = error != null, keyboardOptions = number, modifier = Modifier.weight(1f),
+        )
+        OutlinedTextField(
+            to, { to = it.filter(Char::isDigit).take(2); save(from, to) },
+            label = { Text("To") }, singleLine = true, isError = error != null, keyboardOptions = number, modifier = Modifier.weight(1f),
+        )
+    }
+    error?.let {
+        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 24.dp))
     }
 }
 

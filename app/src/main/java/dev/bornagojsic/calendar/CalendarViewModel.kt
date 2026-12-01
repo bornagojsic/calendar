@@ -112,9 +112,11 @@ class CalendarViewModel(
                 eventMinutes = p[EVENT_MINUTES] ?: Prefs().eventMinutes,
                 snoozeMinutes = p[SNOOZE_MINUTES] ?: Prefs().snoozeMinutes,
                 hiddenAccounts = p[HIDDEN_ACCOUNTS].orEmpty(),
-                // Stored as "start-end", end exclusive.
-                fullHours = p[FULL_HOURS]?.split('-')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 2 }
-                    ?.let { (a, b) -> a until b } ?: Prefs().fullHours,
+                // Stored as "start-end", end exclusive, or "off".
+                fullHours = p[FULL_HOURS].let { v ->
+                    if (v == "off") null
+                    else v?.split('-')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 2 }?.let { (a, b) -> a until b } ?: Prefs().fullHours
+                },
             )
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -140,8 +142,8 @@ class CalendarViewModel(
         viewModelScope.launch { settings.edit { it[SNOOZE_MINUTES] = minutes } }
     }
 
-    fun setFullHours(hours: IntRange) {
-        viewModelScope.launch { settings.edit { it[FULL_HOURS] = "${hours.first}-${hours.last + 1}" } }
+    fun setFullHours(hours: IntRange?) {
+        viewModelScope.launch { settings.edit { it[FULL_HOURS] = hours?.let { h -> "${h.first}-${h.last + 1}" } ?: "off" } }
     }
 
     fun setAccountHidden(key: String, hidden: Boolean) {

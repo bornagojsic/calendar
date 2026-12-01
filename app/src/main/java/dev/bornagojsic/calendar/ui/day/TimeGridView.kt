@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bornagojsic.calendar.domain.Event
 import dev.bornagojsic.calendar.domain.hourAt
@@ -64,6 +65,7 @@ import dev.bornagojsic.calendar.ui.eventColor
 import dev.bornagojsic.calendar.ui.label
 import dev.bornagojsic.calendar.ui.rememberHourFormat
 import dev.bornagojsic.calendar.ui.rememberTimeFormat
+import dev.bornagojsic.calendar.ui.is24Hour
 import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -73,7 +75,9 @@ import java.time.format.TextStyle
 import java.time.temporal.ChronoUnit
 import androidx.compose.ui.platform.LocalConfiguration
 
-private val GUTTER = 48.dp
+/** Hour label column: narrower for the 24h "13" than the 12h "11 PM"; in sp so it grows with the label text. */
+@Composable
+private fun gutter(): Dp = with(LocalDensity.current) { (if (is24Hour()) 26.sp else 48.sp).toDp() }
 
 /** Day, 3-day and Week views: an all-day strip over a 24h grid (hours outside the full window shorter), [days] columns per page. */
 @Composable
@@ -89,7 +93,7 @@ fun TimeGridView(
     val first = firstDayOfWeek()
     val base = LocalDate.ofEpochDay(rememberSaveable { (if (days == 7) weekStart(date, first) else date).toEpochDay() })
     var hourHeight by rememberSaveable { mutableFloatStateOf(48f) }
-    val full = LocalPrefs.current.fullHours
+    val full = LocalPrefs.current.fullHours ?: 0 until 24
     val density = LocalDensity.current
     val scroll = rememberScrollState(with(density) { (hourHeight.dp * hourTop(7f, full)).roundToPx() }) // open at 7:00
     val now by produceState(LocalTime.now()) {
@@ -156,7 +160,7 @@ private fun TimeGridPage(
     val today = LocalDate.now()
     val border = MaterialTheme.colorScheme.outlineVariant
     Column(Modifier.fillMaxSize()) {
-        Column(Modifier.padding(start = GUTTER, top = 4.dp, bottom = 4.dp)) {
+        Column(Modifier.padding(start = gutter(), top = 4.dp, bottom = 4.dp)) {
             Row { days.forEach { day -> Box(Modifier.weight(1f)) { DayLabel(day, day == today) } } }
             val bars = remember(events, days, zone) { layoutBars(events.filter { it.isBar }, days, zone) }
             // Capped so a pile of all-day events can't squeeze out the time grid.
@@ -239,7 +243,7 @@ private fun DayLabel(day: LocalDate, isToday: Boolean) {
 @Composable
 private fun HourLabels(hourHeight: Dp, full: IntRange) {
     val format = rememberHourFormat()
-    Box(Modifier.width(GUTTER).height(hourHeight * hourTop(24f, full))) {
+    Box(Modifier.width(gutter()).height(hourHeight * hourTop(24f, full))) {
         for (h in 1 until 24) {
             Text(
                 LocalTime.of(h, 0).format(format),
