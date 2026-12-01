@@ -68,9 +68,9 @@ fun is24Hour(): Boolean = LocalPrefs.current.clock24 ?: DateFormat.is24HourForma
 @Composable
 fun rememberTimeFormat(): DateTimeFormatter = rememberClockFormat("HH:mm", "h:mm a")
 
-/** Hour-only labels for the time grid gutter ("13:00" or "1 PM"). */
+/** Hour-only labels for the time grid gutter ("13" or "1 PM"). */
 @Composable
-fun rememberHourFormat(): DateTimeFormatter = rememberClockFormat("HH:mm", "h a")
+fun rememberHourFormat(): DateTimeFormatter = rememberClockFormat("H", "h a")
 
 @Composable
 private fun rememberClockFormat(pattern24: String, pattern12: String): DateTimeFormatter {

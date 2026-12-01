@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -72,6 +73,8 @@ fun SettingsScreen(
     onDefaultReminders: (allDay: Boolean, List<Int>) -> Unit,
     onEventMinutes: (Int) -> Unit,
     onSnoozeMinutes: (Int) -> Unit,
+    onFullWindow: (Boolean) -> Unit,
+    onFullHours: (IntRange) -> Unit,
     /** Keys of every account with calendars on the device; see `CalendarInfo.accountKey`. */
     deviceAccounts: List<String>,
     onAccountHidden: (key: String, hidden: Boolean) -> Unit,
@@ -84,13 +87,14 @@ fun SettingsScreen(
     BackHandler(onBack = onClose)
     val locale = LocalConfiguration.current.locales[0]
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Column(Modifier.fillMaxSize()) {
+        // imePadding: edge-to-edge, so the Full window hour boxes need room to scroll above the keyboard.
+        Column(Modifier.fillMaxSize().imePadding()) {
             TopAppBar(
                 title = { Text("Settings") },
                 navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
-            Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+            Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
                 Choice(
                     "Week starts on",
                     listOf(null, DayOfWeek.MONDAY, DayOfWeek.SUNDAY, DayOfWeek.SATURDAY),
@@ -106,6 +110,8 @@ fun SettingsScreen(
                     { when (it) { null -> "Phone default"; false -> "12-hour"; true -> "24-hour" } },
                     onClock24,
                 )
+                HorizontalDivider()
+                FullWindow(prefs.fullWindow, prefs.fullHours, onFullWindow, onFullHours)
                 HorizontalDivider()
                 Choice("Default event length", listOf(15, 30, 60, 120), prefs.eventMinutes, ::duration, onEventMinutes)
                 HorizontalDivider()
@@ -139,7 +145,8 @@ private fun Title(text: String) = Text(
     text,
     style = MaterialTheme.typography.titleSmall,
     color = MaterialTheme.colorScheme.primary,
-    modifier = Modifier.padding(start = 24.dp, top = 20.dp, bottom = 4.dp),
+    // top: matches the gap a section's last row leaves above the divider.
+    modifier = Modifier.padding(start = 24.dp, top = 12.dp, bottom = 4.dp),
 )
 
 /** Accounts with calendars on the device; a switched-off account leaves the drawer, views and search but still notifies. */
@@ -166,6 +173,50 @@ private fun DeviceAccounts(accounts: List<String>, hidden: Set<String>, onHidden
             }
             Switch(shown, onCheckedChange = null)
         }
+    }
+}
+
+/** Switch, then From and To hour boxes (disabled while off); a valid pair is saved as soon as it's typed. */
+@Composable
+private fun FullWindow(on: Boolean, hours: IntRange, onSwitch: (Boolean) -> Unit, onChange: (IntRange) -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(on, role = Role.Switch, onValueChange = onSwitch)
+            .padding(start = 24.dp, end = 24.dp, top = 6.dp),
+    ) {
+        Text("Full window", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+        Switch(on, onCheckedChange = null)
+    }
+    var from by rememberSaveable { mutableStateOf(hours.first.toString()) }
+    var to by rememberSaveable { mutableStateOf((hours.last + 1).toString()) }
+    val start = from.toIntOrNull()
+    val end = to.toIntOrNull()
+    val error = if (!on) null else when {
+        start == null || start !in 0..23 -> "From must be 0 to 23"
+        end == null || end !in 1..24 -> "To must be 1 to 24"
+        start >= end -> "From must be before To"
+        else -> null
+    }
+    fun save(f: String, t: String) {
+        val a = f.toIntOrNull() ?: return
+        val b = t.toIntOrNull() ?: return
+        if (a in 0..23 && b in 1..24 && a < b) onChange(a until b)
+    }
+    val number = KeyboardOptions(keyboardType = KeyboardType.Number)
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = if (error == null) 16.dp else 4.dp)) {
+        OutlinedTextField(
+            from, { from = it.filter(Char::isDigit).take(2); save(from, to) },
+            label = { Text("From") }, enabled = on, singleLine = true, isError = error != null, keyboardOptions = number, modifier = Modifier.weight(1f),
+        )
+        OutlinedTextField(
+            to, { to = it.filter(Char::isDigit).take(2); save(from, to) },
+            label = { Text("To") }, enabled = on, singleLine = true, isError = error != null, keyboardOptions = number, modifier = Modifier.weight(1f),
+        )
+    }
+    error?.let {
+        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 16.dp))
     }
 }
 
