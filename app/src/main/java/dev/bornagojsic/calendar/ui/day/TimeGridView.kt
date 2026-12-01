@@ -93,7 +93,7 @@ fun TimeGridView(
     val first = firstDayOfWeek()
     val base = LocalDate.ofEpochDay(rememberSaveable { (if (days == 7) weekStart(date, first) else date).toEpochDay() })
     var hourHeight by rememberSaveable { mutableFloatStateOf(48f) }
-    val full = LocalPrefs.current.fullHours ?: 0 until 24
+    val full = LocalPrefs.current.let { if (it.fullWindow) it.fullHours else 0 until 24 }
     val density = LocalDensity.current
     val scroll = rememberScrollState(with(density) { (hourHeight.dp * hourTop(7f, full)).roundToPx() }) // open at 7:00
     val now by produceState(LocalTime.now()) {

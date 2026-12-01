@@ -296,7 +296,7 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
         if (settingsOpen) prefs?.let {
             SettingsScreen(
                 it, vm::setWeekStart, vm::setClock24,
-                vm::setDefaultReminders, vm::setEventMinutes, vm::setSnoozeMinutes, vm::setFullHours,
+                vm::setDefaultReminders, vm::setEventMinutes, vm::setSnoozeMinutes, vm::setFullWindow, vm::setFullHours,
                 allCalendars.orEmpty().map { c -> c.accountKey }.distinct(), vm::setAccountHidden,
                 vm::setSyncMinutes, accounts, vm::addAccount, vm::removeAccount,
                 onClose = { settingsOpen = false },

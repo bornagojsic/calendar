@@ -137,8 +137,10 @@ data class Prefs(
     val hiddenAccounts: Set<String> = emptySet(),
     /** Sync interval of the app's own CalDAV accounts. */
     val syncMinutes: Int = 15,
-    /** Hours shown at full height in the Day, 3-day and Week views; the rest are [SHORT_HOUR] tall. null: all full height. */
-    val fullHours: IntRange? = 6 until 21,
+    /** Hours shown at full height in the Day, 3-day and Week views; the rest are [SHORT_HOUR] tall. */
+    val fullHours: IntRange = 6 until 21,
+    /** Off: every hour is full height; [fullHours] is kept for when it's switched back on. */
+    val fullWindow: Boolean = true,
 ) {
     fun firstDayOfWeek(locale: Locale = Locale.getDefault()): DayOfWeek = weekStart ?: WeekFields.of(locale).firstDayOfWeek
 

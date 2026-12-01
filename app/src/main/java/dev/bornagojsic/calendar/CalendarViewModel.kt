@@ -1,6 +1,7 @@
 package dev.bornagojsic.calendar
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -61,6 +62,7 @@ private val TIMED_REMINDERS = stringPreferencesKey("timed_reminders")
 private val ALL_DAY_REMINDERS = stringPreferencesKey("all_day_reminders")
 private val EVENT_MINUTES = intPreferencesKey("event_minutes")
 private val FULL_HOURS = stringPreferencesKey("full_hours")
+private val FULL_WINDOW = booleanPreferencesKey("full_window")
 private val HIDDEN_ACCOUNTS = stringSetPreferencesKey("hidden_accounts")
 
 /** Read by the reminder notification too. */
@@ -112,11 +114,10 @@ class CalendarViewModel(
                 eventMinutes = p[EVENT_MINUTES] ?: Prefs().eventMinutes,
                 snoozeMinutes = p[SNOOZE_MINUTES] ?: Prefs().snoozeMinutes,
                 hiddenAccounts = p[HIDDEN_ACCOUNTS].orEmpty(),
-                // Stored as "start-end", end exclusive, or "off".
-                fullHours = p[FULL_HOURS].let { v ->
-                    if (v == "off") null
-                    else v?.split('-')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 2 }?.let { (a, b) -> a until b } ?: Prefs().fullHours
-                },
+                // Stored as "start-end", end exclusive.
+                fullHours = p[FULL_HOURS]?.split('-')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 2 }
+                    ?.let { (a, b) -> a until b } ?: Prefs().fullHours,
+                fullWindow = p[FULL_WINDOW] ?: Prefs().fullWindow,
             )
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -142,8 +143,12 @@ class CalendarViewModel(
         viewModelScope.launch { settings.edit { it[SNOOZE_MINUTES] = minutes } }
     }
 
-    fun setFullHours(hours: IntRange?) {
-        viewModelScope.launch { settings.edit { it[FULL_HOURS] = hours?.let { h -> "${h.first}-${h.last + 1}" } ?: "off" } }
+    fun setFullHours(hours: IntRange) {
+        viewModelScope.launch { settings.edit { it[FULL_HOURS] = "${hours.first}-${hours.last + 1}" } }
+    }
+
+    fun setFullWindow(on: Boolean) {
+        viewModelScope.launch { settings.edit { it[FULL_WINDOW] = on } }
     }
 
     fun setAccountHidden(key: String, hidden: Boolean) {
