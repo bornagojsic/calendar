@@ -45,6 +45,16 @@
         <receiver
             android:name=".reminders.SnoozeReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".reminders.TaskReminderReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".reminders.TaskBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".sync.AuthenticatorService"
             android:exported="true">

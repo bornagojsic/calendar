@@ -13,6 +13,7 @@ import android.provider.CalendarContract.Calendars
 import android.provider.CalendarContract.Events
 import android.provider.CalendarContract.Reminders
 import android.database.Cursor
+import dev.bornagojsic.calendar.data.TaskStore
 import kotlinx.coroutines.CancellationException
 import at.bitfire.dav4jvm.QuotedStringUtils
 import at.bitfire.dav4jvm.ktor.DavCalendar
@@ -58,8 +59,15 @@ import kotlinx.coroutines.flow.toList
 import java.io.IOException
 import java.util.UUID
 
-/** A VEVENT calendar collection on the server. */
-data class RemoteCalendar(val url: Url, val name: String, val color: Int?, val writable: Boolean)
+/** A CalDAV collection on the server (events, tasks, or both). */
+data class RemoteCalendar(
+    val url: Url,
+    val name: String,
+    val color: Int?,
+    val writable: Boolean,
+    val supportsEvents: Boolean = true,
+    val supportsTasks: Boolean = false,
+)
 
 /** A request to a host other than the account's server, refused so the login isn't sent there. */
 class OriginRefusedException(message: String) : DavException(message)
@@ -102,7 +110,7 @@ suspend fun findHome(client: HttpClient, base: Url): Url {
     throw IOException("No CalDAV server found at $base")
 }
 
-/** Calendars in [home] that hold events, and whether the listing is complete (no failed or truncated responses). */
+/** Collections in [home] that hold events or tasks, and whether the listing is complete (no failed or truncated responses). */
 suspend fun remoteCalendars(client: HttpClient, home: Url): Pair<List<RemoteCalendar>, Boolean> {
     var complete = true
     val calendars = DavResource(client, home).propfind(
@@ -110,17 +118,23 @@ suspend fun remoteCalendars(client: HttpClient, home: Url): Pair<List<RemoteCale
     ).responses()
         .filter { r ->
             if (!r.isSuccess() || !r.error.isNullOrEmpty()) complete = false
+            val comps = r[SupportedCalendarComponentSet::class.java]
+            val supportsEvents = comps?.supportsEvents != false
+            val supportsTasks = comps?.supportsTasks != false
             sameOrigin(r.href, home) &&
                 r[ResourceType::class.java]?.types?.contains(CalDAV.Calendar) == true &&
-                    // No component set means the calendar takes every kind.
-                    r[SupportedCalendarComponentSet::class.java]?.supportsEvents != false
+                (supportsEvents || supportsTasks)
         }
         .map { r ->
+            val comps = r[SupportedCalendarComponentSet::class.java]
             RemoteCalendar(
                 url = r.href.withTrailingSlash(),
                 name = r[DisplayName::class.java]?.displayName?.takeIf { it.isNotBlank() } ?: r.hrefName(),
                 color = r[CalendarColor::class.java]?.color,
                 writable = r[CurrentUserPrivilegeSet::class.java]?.mayWriteContent ?: true,
+                // No component set means the collection accepts every component type.
+                supportsEvents = comps?.supportsEvents != false,
+                supportsTasks = comps?.supportsTasks != false,
             )
         }
         .toList()
@@ -155,7 +169,13 @@ private val EVENT_COLUMNS = arrayOf(
  * ctag in `CAL_SYNC1`; series masters keep the resource name in `_SYNC_ID`, its etag in `SYNC_DATA1` and the iCalendar
  * last seen in `SYNC_DATA2`. Local changes are pushed first; on conflict the server wins.
  */
-class CalDavSync(private val account: Account, private val provider: ContentProviderClient, private val client: HttpClient) {
+class CalDavSync(
+    private val account: Account,
+    private val provider: ContentProviderClient,
+    private val client: HttpClient,
+    private val taskStore: TaskStore? = null,
+    private val onTasksSynced: () -> Unit = {},
+) {
 
     /** Series uploads and whole calendars that failed in this run; they are retried on the next sync. */
     var failedUploads = 0
@@ -174,14 +194,15 @@ class CalDavSync(private val account: Account, private val provider: ContentProv
 
     suspend fun run(home: Url) {
         val (remote, complete) = remoteCalendars(client, home)
+        val eventCalendars = remote.filter { it.supportsEvents }
         val local = provider.query(
             calendarsUri, arrayOf(Calendars._ID, Calendars._SYNC_ID, Calendars.CAL_SYNC1),
             "${Calendars.ACCOUNT_NAME} = ? AND ${Calendars.ACCOUNT_TYPE} = ?", arrayOf(account.name, account.type), null,
         )?.use { c -> buildMap { while (c.moveToNext()) put(c.getString(1), c.getLong(0) to c.getString(2)) } }.orEmpty()
         // Calendars deleted on the server go, with their events, unless the listing may have left some out.
-        if (complete) local.filterKeys { url -> remote.none { it.url.toString() == url } }
+        if (complete) local.filterKeys { url -> eventCalendars.none { it.url.toString() == url } }
             .forEach { (_, v) -> provider.delete(ContentUris.withAppendedId(calendarsUri, v.first), null, null) }
-        for (cal in remote) {
+        for (cal in eventCalendars) {
             val values = ContentValues().apply {
                 put(Calendars.CALENDAR_DISPLAY_NAME, cal.name)
                 put(Calendars.CALENDAR_COLOR, cal.color ?: DEFAULT_COLOR)
@@ -213,6 +234,126 @@ class CalDavSync(private val account: Account, private val provider: ContentProv
                 failedUploads++
             }
         }
+        val store = taskStore ?: return
+        syncTaskLists(store, remote.filter { it.supportsTasks }, complete)
+        onTasksSynced()
+    }
+
+    private suspend fun syncTaskLists(store: TaskStore, remote: List<RemoteCalendar>, complete: Boolean) {
+        val local = store.listsForAccount(account.name, account.type)
+        if (complete) local.filterKeys { url -> remote.none { it.url.toString() == url } }
+            .forEach { (_, list) -> store.deleteList(list.id) }
+        for (cal in remote) {
+            val known = local[cal.url.toString()]
+            val id = store.upsertList(account.name, account.type, cal.url.toString(), cal.name, cal.color ?: DEFAULT_COLOR, cal.writable)
+            try {
+                syncTasks(store, id, cal.url, known?.ctag)
+            } catch (e: Exception) {
+                if (e is UnauthorizedException || e is OriginRefusedException || e is CancellationException) throw e
+                android.util.Log.w("CalDavSync", "Sync of task list ${cal.url} failed", e)
+                failedUploads++
+            }
+        }
+    }
+
+    private suspend fun syncTasks(store: TaskStore, listId: Long, url: Url, ctag: String?) {
+        val dav = DavCalendar(client, url)
+        val pushed = pushTasks(store, listId, url)
+        val newCtag = dav.propfind(0, CalDAV.GetCTag).responses().firstOrNull()?.get(GetCTag::class.java)?.cTag
+        if (!pushed && newCtag != null && newCtag == ctag) return
+
+        val remote = HashMap<String, String?>()
+        var complete = true
+        dav.calendarQuery("VTODO", null, null).responses().collect { r ->
+            if (!r.isSuccess() || !r.error.isNullOrEmpty()) complete = false
+            else if (r.href != url) remote[r.hrefName()] = r[GetETag::class.java]?.eTag
+        }
+        val local = store.syncedTasks(listId)
+        if (complete) local.filterKeys { it !in remote }.values.forEach { store.hardDeleteTask(it.first) }
+        val missing = remote.filter { (name, etag) -> etag == null || local[name]?.second != etag }.keys.toMutableSet()
+        missing.toList().chunked(50).forEach { names ->
+            dav.multiget(names.map { member(url, it) }).responses().collect { r ->
+                val ics = r[CalendarData::class.java]?.iCalendar
+                if (r.isSuccess() && ics != null) try {
+                    val row = parseTask(ics)
+                    if (row != null) store.upsertSyncedTask(listId, r.hrefName(), r[GetETag::class.java]?.eTag, ics, row)
+                    missing -= r.hrefName()
+                } catch (e: Exception) {
+                    android.util.Log.w("CalDavSync", "Couldn't store task ${r.hrefName()}", e)
+                    failedUploads++
+                } else android.util.Log.w("CalDavSync", "No task data for ${r.hrefName()}: ${r.status}")
+            }
+        }
+        if (complete && missing.isEmpty()) store.updateListCtag(listId, newCtag)
+    }
+
+    private suspend fun pushTasks(store: TaskStore, listId: Long, url: Url): Boolean {
+        val dirty = store.dirtyTasks(listId)
+        dirty.forEach { rec ->
+            try {
+                pushTask(store, listId, url, rec.id)
+            } catch (e: UnauthorizedException) {
+                throw e
+            } catch (e: OriginRefusedException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("CalDavSync", "Upload of task ${rec.id} failed", e)
+                failedUploads++
+            }
+        }
+        return dirty.isNotEmpty()
+    }
+
+    private suspend fun pushTask(store: TaskStore, listId: Long, url: Url, taskId: Long) {
+        store.markUploading(taskId)
+        val rec = store.getSyncRecord(taskId) ?: return
+        val name = rec.syncId
+        val uploaded = rec.rawIcs != null
+        var etag = rec.etag
+        if (uploaded && name != null && etag == null) {
+            val got = fetch(url, name) ?: return store.hardDeleteTask(taskId)
+            if (got.second != rec.rawIcs) {
+                if (rec.deleted) store.hardDeleteTask(taskId)
+                else parseTask(got.second)?.let { store.upsertSyncedTask(listId, name, got.first, got.second, it, force = true) }
+                return
+            }
+            etag = got.first ?: throw IOException("No ETag for $name")
+        }
+        val ifMatch = etag?.let { headersOf(HttpHeaders.IfMatch, QuotedStringUtils.asQuotedString(it)) }
+        if (rec.deleted) {
+            if (name != null) try {
+                DavResource(client, member(url, name)).delete(ifMatch) {}
+            } catch (_: NotFoundException) {
+            } catch (_: PreconditionFailedException) {
+                // Changed on the server since: the next pull brings the server's copy back.
+            }
+            store.hardDeleteTask(taskId)
+            return
+        }
+        val uid = rec.uid.ifBlank { UUID.randomUUID().toString() }
+        val file = name ?: "$uid.ics"
+        if (name == null) store.setSyncId(taskId, file, uid)
+        val ics = toTaskICal(rec.toRow(uid), rec.rawIcs)
+        val (newEtag, newIcs) = try {
+            val putEtag = DavResource(client, member(url, file)).put(
+                TextContent(ics, DavCalendar.MIME_ICALENDAR_UTF8), putPrecondition(uploaded, etag),
+            ) { GetETag.fromHttpResponse(it)?.eTag }
+            if (putEtag != null) putEtag to ics
+            else try {
+                fetch(url, file)?.takeIf { it.first != null } ?: (null to ics)
+            } catch (_: IOException) {
+                null to ics
+            } catch (_: DavException) {
+                null to ics
+            }
+        } catch (_: PreconditionFailedException) {
+            val got = fetch(url, file)
+            if (got == null) store.hardDeleteTask(taskId)
+            else parseTask(got.second)?.let { store.upsertSyncedTask(listId, file, got.first, got.second, it, force = true) }
+            return
+        }
+        store.markUploaded(taskId, file, uid, newEtag, newIcs)
+        if (newIcs != ics) parseTask(newIcs)?.let { store.upsertSyncedTask(listId, file, newEtag, newIcs, it) }
     }
 
     private suspend fun syncEvents(calendarId: Long, url: Url, ctag: String?) {

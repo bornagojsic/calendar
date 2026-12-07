@@ -20,10 +20,29 @@ import dev.bornagojsic.calendar.domain.Prefs
 import dev.bornagojsic.calendar.ui.schedule.SearchResults
 import dev.bornagojsic.calendar.ui.settings.SettingsScreen
 import android.content.Context
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.key
+import dev.bornagojsic.calendar.data.TaskStore
+import dev.bornagojsic.calendar.domain.Task
+import dev.bornagojsic.calendar.reminders.EXTRA_TASK_ID
+import dev.bornagojsic.calendar.reminders.TaskReminderScheduler
+import dev.bornagojsic.calendar.ui.tasks.TaskComposerSheet
+import dev.bornagojsic.calendar.ui.tasks.TaskDetailSheet
+import dev.bornagojsic.calendar.ui.tasks.TasksView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -111,10 +130,16 @@ class MainActivity : ComponentActivity() {
     /** The occurrence a tapped reminder points at, until the screen shows it. */
     private var opening by mutableStateOf<Pair<Long, Instant>?>(null)
 
+    /** The task a tapped task reminder points at, until the screen shows it. */
+    private var openingTask by mutableStateOf<Long?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Only on a fresh start: after rotation the sheet is already open, or the user closed it.
-        if (savedInstanceState == null) opening = intent.reminder()
+        if (savedInstanceState == null) {
+            opening = intent.reminder()
+            openingTask = intent.taskReminder()
+        }
         // Dark-only app: force light system bar icons even when the phone is in light mode.
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -129,7 +154,12 @@ class MainActivity : ComponentActivity() {
                         granted = hasPermissions()
                         onPauseOrDispose {}
                     }
-                    if (granted) CalendarScreen(opening, onOpened = { opening = null }) else PermissionScreen(onResult = { granted = hasPermissions() })
+                    if (granted) CalendarScreen(
+                        opening = opening,
+                        onOpened = { opening = null },
+                        openingTask = openingTask,
+                        onOpenedTask = { openingTask = null },
+                    ) else PermissionScreen(onResult = { granted = hasPermissions() })
                 }
             }
         }
@@ -138,10 +168,13 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.reminder()?.let { opening = it }
+        intent.taskReminder()?.let { openingTask = it }
     }
 
     private fun Intent.reminder() = getLongExtra(EXTRA_EVENT_ID, -1).takeIf { it >= 0 }
         ?.let { it to Instant.ofEpochMilli(getLongExtra(EXTRA_BEGIN, 0)) }
+
+    private fun Intent.taskReminder() = getLongExtra(EXTRA_TASK_ID, -1).takeIf { it >= 0 }
 
     private fun hasPermissions() = PERMISSIONS.all {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
@@ -181,37 +214,84 @@ internal val Context.settings by preferencesDataStore("settings")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) {
+private fun CalendarScreen(
+    opening: Pair<Long, Instant>?,
+    onOpened: () -> Unit,
+    openingTask: Long?,
+    onOpenedTask: () -> Unit,
+) {
     // Application context: the ViewModel outlives the Activity.
     val app = LocalContext.current.applicationContext
     val vm: CalendarViewModel = viewModel(factory = viewModelFactory {
-        initializer { CalendarViewModel(CalendarRepository(app.contentResolver), app.settings, CalDavAccounts(app)) }
+        initializer {
+            CalendarViewModel(
+                repo = CalendarRepository(app.contentResolver),
+                taskStore = TaskStore.get(app),
+                settings = app.settings,
+                caldav = CalDavAccounts(app),
+                onTaskRemindersChanged = { TaskReminderScheduler.scheduleNext(app) },
+                onCancelTaskNotification = { TaskReminderScheduler.cancelNotification(app, it) },
+            )
+        }
     })
     val calendars by vm.calendars.collectAsStateWithLifecycle()
     val allCalendars by vm.allCalendars.collectAsStateWithLifecycle()
+    val taskLists by vm.taskLists.collectAsStateWithLifecycle()
+    val allTaskLists by vm.allTaskLists.collectAsStateWithLifecycle()
+    val allTasks by vm.allTasks.collectAsStateWithLifecycle()
     val mode by vm.mode.collectAsStateWithLifecycle()
     val date by vm.date.collectAsStateWithLifecycle()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     val titleFormat = remember { DateTimeFormatter.ofPattern("LLLL yyyy") }
     var picking by rememberSaveable { mutableStateOf(false) }
+    var fabExpanded by rememberSaveable { mutableStateOf(false) }
+    var selectedTaskListId by rememberSaveable { mutableStateOf<Long?>(null) }
     val selected by vm.selected.collectAsStateWithLifecycle()
     val details by vm.details.collectAsStateWithLifecycle()
+    val selectedTask by vm.selectedTask.collectAsStateWithLifecycle()
     val prefs by vm.prefs.collectAsStateWithLifecycle()
     val query by vm.query.collectAsStateWithLifecycle()
     val results by vm.results.collectAsStateWithLifecycle()
+    val taskResults by vm.taskResults.collectAsStateWithLifecycle()
     val accounts by vm.accounts.collectAsStateWithLifecycle()
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val onError: (Throwable) -> Unit = { Toast.makeText(context, "Couldn't save: ${it.message}", Toast.LENGTH_LONG).show() }
-    fun create(start: LocalDateTime?) {
+    fun createEvent(start: LocalDateTime?) {
         val ok = if (start == null) vm.create() else vm.create(start)
         if (!ok) Toast.makeText(context, "No writable calendar", Toast.LENGTH_SHORT).show()
+    }
+    fun createTask(dueDate: LocalDate? = null, preferredListId: Long? = null) {
+        if (!vm.createTask(dueDate, preferredListId)) {
+            Toast.makeText(context, "No writable task list", Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun toggleTask(task: Task) {
+        val next = !task.completed
+        vm.setTaskCompleted(task, next, onError)
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val res = snackbarHostState.showSnackbar(
+                message = if (next) "Task completed" else "Marked incomplete",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short,
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                vm.setTaskCompleted(task, !next, onError)
+            }
+        }
     }
     LaunchedEffect(opening) {
         opening?.let { (id, begin) -> vm.open(id, begin) }
         onOpened()
     }
+    LaunchedEffect(openingTask) {
+        openingTask?.let { vm.openTask(it) }
+        onOpenedTask()
+    }
+    LaunchedEffect(mode, query) { fabExpanded = false }
     // Not part of the gate above: the calendar works without reminders. The system stops asking after two denials.
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -219,6 +299,7 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+    BackHandler(enabled = fabExpanded) { fabExpanded = false }
     BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
     BackHandler(enabled = query != null) { vm.search(null) }
 
@@ -235,7 +316,9 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
                     },
                     // All accounts hidden: show no list rather than the "no calendars on this device" hint.
                     calendars = calendars.takeUnless { it.isNullOrEmpty() && !allCalendars.isNullOrEmpty() },
-                    onToggle = { vm.setVisible(it.id, !it.visible) },
+                    onToggleCalendar = { vm.setVisible(it.id, !it.visible) },
+                    taskLists = taskLists.takeUnless { it.isNullOrEmpty() && !allTaskLists.isNullOrEmpty() },
+                    onToggleTaskList = { vm.setTaskListVisible(it.id, !it.visible) },
                     onSettings = {
                         settingsOpen = true
                         scope.launch { drawerState.close() }
@@ -245,13 +328,18 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
         ) {
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
                 topBar = {
                     if (query != null) SearchBar(query.orEmpty(), vm::search) else TopAppBar(
                         title = {
-                            Text(
-                                date.format(titleFormat),
-                                modifier = Modifier.clickable(onClickLabel = "Pick a date") { picking = true },
-                            )
+                            if (mode == ViewMode.TASKS) {
+                                Text("Tasks")
+                            } else {
+                                Text(
+                                    date.format(titleFormat),
+                                    modifier = Modifier.clickable(onClickLabel = "Pick a date") { picking = true },
+                                )
+                            }
                         },
                         navigationIcon = {
                             IconButton(onClick = { scope.launch { drawerState.open() } }) {
@@ -260,7 +348,7 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
                         },
                         actions = {
                             IconButton(onClick = { vm.search("") }) { Icon(Icons.Default.Search, contentDescription = "Search") }
-                            TodayButton(onClick = { vm.setDate(LocalDate.now()) })
+                            if (mode != ViewMode.TASKS) TodayButton(onClick = { vm.setDate(LocalDate.now()) })
                             var overflow by remember { mutableStateOf(false) }
                             IconButton(onClick = { overflow = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More options") }
                             DropdownMenu(overflow, onDismissRequest = { overflow = false }) {
@@ -274,30 +362,81 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
                     )
                 },
                 floatingActionButton = {
-                    if (query == null) FloatingActionButton(onClick = { create(null) }) { Icon(Icons.Default.Add, contentDescription = "New event") }
+                    if (query == null) {
+                        if (mode == ViewMode.TASKS) {
+                            FloatingActionButton(onClick = { createTask(dueDate = null, preferredListId = selectedTaskListId) }) {
+                                Icon(Icons.Default.Add, contentDescription = "New task")
+                            }
+                        } else {
+                            SpeedDialFab(
+                                expanded = fabExpanded,
+                                onToggle = { fabExpanded = !fabExpanded },
+                                onTask = {
+                                    fabExpanded = false
+                                    createTask(dueDate = date)
+                                },
+                                onEvent = {
+                                    fabExpanded = false
+                                    createEvent(null)
+                                },
+                            )
+                        }
+                    }
                 },
             ) { padding ->
-                PullToRefreshBox(vm.refreshing, vm::refresh, Modifier.fillMaxSize().padding(padding)) {
-                    // key: each view keeps its own pager/list state; switching views (or the week start) starts fresh at `date`.
-                    if (query != null) results?.let { SearchResults(it, vm::select) } else key(mode, prefs?.weekStart) {
-                        when (val m = mode.takeIf { prefs != null }) {
-                            null -> Unit
-                            ViewMode.SCHEDULE -> ScheduleView(date, vm::setDate, vm::events, vm::select)
-                            ViewMode.MONTH -> MonthView(date, vm::setDate, onDay = {
-                                vm.setDate(it)
-                                vm.setMode(ViewMode.DAY)
-                            }, vm::events)
-                            else -> TimeGridView(m.days, date, vm::setDate, vm::events, vm::select, onSlot = { create(it) })
+                Box(Modifier.fillMaxSize().padding(padding)) {
+                    PullToRefreshBox(vm.refreshing, vm::refresh, Modifier.fillMaxSize()) {
+                        // key: each view keeps its own pager/list state; switching views (or the week start) starts fresh at `date`.
+                        if (query != null) {
+                            if (results != null || taskResults != null) {
+                                SearchResults(
+                                    events = results.orEmpty(),
+                                    tasks = taskResults.orEmpty(),
+                                    onEvent = vm::select,
+                                    onTask = vm::selectTask,
+                                    onToggleTask = ::toggleTask,
+                                )
+                            }
+                        } else key(mode, prefs?.weekStart) {
+                            when (val m = mode.takeIf { prefs != null }) {
+                                null -> Unit
+                                ViewMode.SCHEDULE -> ScheduleView(date, vm::setDate, vm::events, vm::tasks, vm::select, vm::selectTask, ::toggleTask)
+                                ViewMode.MONTH -> MonthView(date, vm::setDate, onDay = {
+                                    vm.setDate(it)
+                                    vm.setMode(ViewMode.DAY)
+                                }, vm::events, vm::tasks)
+                                ViewMode.TASKS -> TasksView(
+                                    lists = taskLists.orEmpty(),
+                                    tasks = allTasks,
+                                    selectedListId = selectedTaskListId,
+                                    onSelectList = { selectedTaskListId = it },
+                                    onTask = vm::selectTask,
+                                    onToggle = ::toggleTask,
+                                )
+                                else -> TimeGridView(m.days, date, vm::setDate, vm::events, vm::tasks, vm::select, vm::selectTask, ::toggleTask, onSlot = { createEvent(it) })
+                            }
                         }
+                    }
+                    if (fabExpanded) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { fabExpanded = false },
+                        )
                     }
                 }
             }
         }
         if (settingsOpen) prefs?.let {
+            val deviceAccountKeys = (allCalendars.orEmpty().map { c -> c.accountKey } + allTaskLists.orEmpty().map { l -> l.accountKey }).distinct()
             SettingsScreen(
                 it, vm::setWeekStart, vm::setClock24,
                 vm::setDefaultReminders, vm::setEventMinutes, vm::setSnoozeMinutes, vm::setFullWindow, vm::setFullHours,
-                allCalendars.orEmpty().map { c -> c.accountKey }.distinct(), vm::setAccountHidden,
+                deviceAccountKeys, vm::setAccountHidden,
                 vm::setSyncMinutes, accounts, vm::addAccount, vm::removeAccount,
                 onClose = { settingsOpen = false },
             )
@@ -312,6 +451,27 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
                 onDelete = { src, s -> vm.delete(src, s, onError) },
             )
         }
+        selectedTask?.let { task ->
+            TaskDetailSheet(
+                task = task,
+                onDismiss = { vm.selectTask(null) },
+                onToggleCompleted = ::toggleTask,
+                onEdit = vm::editTask,
+                onDelete = { vm.deleteTask(it, onError) },
+            )
+        }
+        vm.taskEditor?.let { draft ->
+            val currentList = allTaskLists?.find { l -> l.id == draft.listId }
+            val availableLists = taskLists.orEmpty() + listOfNotNull(currentList?.takeIf { l -> l !in taskLists.orEmpty() })
+            TaskComposerSheet(
+                draft = draft,
+                lists = availableLists,
+                writing = vm.writing,
+                onChange = vm::updateTaskDraft,
+                onSave = { vm.saveTask(onError) },
+                onDismiss = vm::closeTaskEditor,
+            )
+        }
         vm.editor?.let {
             // All calendars: a reminder can open an event of a hidden account.
             val cal = allCalendars?.find { c -> c.id == it.draft.calendarId }
@@ -321,6 +481,63 @@ private fun CalendarScreen(opening: Pair<Long, Instant>?, onOpened: () -> Unit) 
                 value = cal?.let { c -> vm.palette(c) }.orEmpty()
             }
             EventEditor(it, calendars.orEmpty() + listOfNotNull(cal?.takeIf { c -> c !in calendars.orEmpty() }), palette, vm.writing, vm::update, onSave = { s -> vm.save(s, onError) }, onClose = vm::closeEditor)
+        }
+    }
+}
+
+@Composable
+private fun SpeedDialFab(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onTask: () -> Unit,
+    onEvent: () -> Unit,
+) {
+    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (expanded) {
+            SpeedDialAction("Task", Icons.Default.CheckCircle, onTask)
+            SpeedDialAction("Event", Icons.Default.DateRange, onEvent)
+        }
+        FloatingActionButton(onClick = onToggle) {
+            Icon(
+                if (expanded) Icons.Default.Close else Icons.Default.Add,
+                contentDescription = if (expanded) "Close" else "New",
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpeedDialAction(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.clickable(onClick = onClick),
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        // 56.dp matches the main FAB width so the 40.dp icon button sits dead-center directly above the FAB.
+        Box(Modifier.width(56.dp), contentAlignment = Alignment.Center) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.size(40.dp).clickable(onClick = onClick),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = label, modifier = Modifier.size(20.dp))
+                }
+            }
         }
     }
 }

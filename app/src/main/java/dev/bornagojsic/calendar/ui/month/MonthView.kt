@@ -31,12 +31,16 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.bornagojsic.calendar.domain.BarItem
 import dev.bornagojsic.calendar.domain.Event
-import dev.bornagojsic.calendar.domain.layoutBars
+import dev.bornagojsic.calendar.domain.Task
+import dev.bornagojsic.calendar.domain.layoutBarsWithTasks
 import dev.bornagojsic.calendar.domain.weekStart
 import dev.bornagojsic.calendar.ui.firstDayOfWeek
 import dev.bornagojsic.calendar.ui.DatePager
 import dev.bornagojsic.calendar.ui.EventChip
+import dev.bornagojsic.calendar.ui.TaskChip
+import dev.bornagojsic.calendar.ui.TaskLoader
 import dev.bornagojsic.calendar.ui.chipPitch
 import dev.bornagojsic.calendar.ui.EventLoader
 import java.time.LocalDate
@@ -51,7 +55,7 @@ private val DAY_NUMBER_HEIGHT = 26.dp
 
 /** 6x7 month grid. Tapping a day calls [onDay]. */
 @Composable
-fun MonthView(date: LocalDate, onDate: (LocalDate) -> Unit, onDay: (LocalDate) -> Unit, load: EventLoader) = BoxWithConstraints {
+fun MonthView(date: LocalDate, onDate: (LocalDate) -> Unit, onDay: (LocalDate) -> Unit, load: EventLoader, loadTasks: TaskLoader) = BoxWithConstraints {
     DatePager(
         date = date,
         onDate = onDate,
@@ -62,12 +66,13 @@ fun MonthView(date: LocalDate, onDate: (LocalDate) -> Unit, onDay: (LocalDate) -
     ) { range ->
         val first = weekStart(range.start, firstDayOfWeek())
         val events by remember(range) { load(first, first.plusDays(41)) }.collectAsStateWithLifecycle(emptyList())
-        MonthPage(YearMonth.from(range.start), first, events, onDay)
+        val tasks by remember(range) { loadTasks(first, first.plusDays(41)) }.collectAsStateWithLifecycle(emptyList())
+        MonthPage(YearMonth.from(range.start), first, events, tasks, onDay)
     }
 }
 
 @Composable
-private fun MonthPage(month: YearMonth, first: LocalDate, events: List<Event>, onDay: (LocalDate) -> Unit) {
+private fun MonthPage(month: YearMonth, first: LocalDate, events: List<Event>, tasks: List<Task>, onDay: (LocalDate) -> Unit) {
     val zone = ZoneId.systemDefault()
     val pitch = chipPitch()
     val today = LocalDate.now()
@@ -86,7 +91,7 @@ private fun MonthPage(month: YearMonth, first: LocalDate, events: List<Event>, o
         }
         for (w in 0L until 6) {
             val days = (0L until 7).map { first.plusDays(w * 7 + it) }
-            val bars = remember(events, first, zone) { layoutBars(events, days, zone) }
+            val bars = remember(events, tasks, first, zone) { layoutBarsWithTasks(events, tasks, days, zone) }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                 val width = maxWidth / 7
                 val fits = ((maxHeight - DAY_NUMBER_HEIGHT) / pitch).toInt().coerceAtLeast(0)
@@ -107,13 +112,14 @@ private fun MonthPage(month: YearMonth, first: LocalDate, events: List<Event>, o
                     }
                 }
                 bars.filter { it.slot < shown }.forEach { b ->
-                    EventChip(
-                        b.event,
-                        Modifier
-                            .offset(x = width * b.startCol, y = DAY_NUMBER_HEIGHT + pitch * b.slot)
-                            .width(width * (b.endCol - b.startCol + 1))
-                            .padding(horizontal = 2.dp),
-                    )
+                    val barMod = Modifier
+                        .offset(x = width * b.startCol, y = DAY_NUMBER_HEIGHT + pitch * b.slot)
+                        .width(width * (b.endCol - b.startCol + 1))
+                        .padding(horizontal = 2.dp)
+                    when (val item = b.item) {
+                        is BarItem.EventBar -> EventChip(item.event, barMod)
+                        is BarItem.TaskBar -> TaskChip(item.task, barMod, compact = true)
+                    }
                 }
                 for (c in days.indices) {
                     val hidden = bars.count { it.slot >= shown && c in it.startCol..it.endCol }

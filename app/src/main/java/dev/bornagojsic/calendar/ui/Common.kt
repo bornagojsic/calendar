@@ -1,11 +1,20 @@
 package dev.bornagojsic.calendar.ui
 
 import android.text.format.DateFormat
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -20,10 +29,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -32,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.ColorUtils
 import dev.bornagojsic.calendar.domain.Event
 import dev.bornagojsic.calendar.domain.Prefs
+import dev.bornagojsic.calendar.domain.Task
 import java.time.DayOfWeek
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
@@ -42,6 +62,9 @@ import java.time.format.DateTimeFormatter
 /** Loads events for a day range; the ViewModel's `events`. */
 typealias EventLoader = (first: LocalDate, last: LocalDate) -> Flow<List<Event>>
 
+/** Loads dated tasks for a day range; the ViewModel's `tasks`. */
+typealias TaskLoader = (first: LocalDate, last: LocalDate) -> Flow<List<Task>>
+
 /** Calendar colors toned to one lightness so white text stays legible on the dark canvas. */
 fun eventColor(argb: Int): Color {
     val hsl = FloatArray(3)
@@ -50,6 +73,19 @@ fun eventColor(argb: Int): Color {
     hsl[2] = 0.38f
     return Color(ColorUtils.HSLToColor(hsl))
 }
+
+/** Brighter accent tone derived from a task list color for outlines, checkboxes, and time labels on dark surfaces. */
+fun taskAccentColor(argb: Int): Color {
+    val hsl = FloatArray(3)
+    ColorUtils.colorToHSL(argb, hsl)
+    hsl[1] = hsl[1].coerceIn(0.45f, 0.85f)
+    hsl[2] = 0.64f
+    return Color(ColorUtils.HSLToColor(hsl))
+}
+
+fun taskFillColor(argb: Int): Color = taskAccentColor(argb).copy(alpha = 0.16f)
+
+fun taskBorderColor(argb: Int): Color = taskAccentColor(argb).copy(alpha = 0.72f)
 
 val Event.label get() = title.ifBlank { "(No title)" }
 
@@ -95,6 +131,88 @@ fun EventChip(event: Event, modifier: Modifier = Modifier) {
             .background(eventColor(event.color), MaterialTheme.shapes.extraSmall)
             .padding(horizontal = 4.dp, vertical = 1.dp),
     )
+}
+
+/** Circular task completion checkbox rendered in the list's accent color. */
+@Composable
+fun TaskCheckbox(
+    completed: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 18.dp,
+    onToggle: (() -> Unit)? = null,
+) {
+    val boxMod = if (onToggle != null) {
+        modifier.clip(CircleShape).clickable(role = Role.Checkbox, onClick = onToggle)
+    } else modifier
+    Box(boxMod, contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(size)) {
+            val strokePx = (size.toPx() * 0.12f).coerceAtLeast(1.3.dp.toPx())
+            if (completed) {
+                drawCircle(color = color)
+                val w = this.size.width
+                val h = this.size.height
+                drawLine(
+                    color = Color(0xFF0A0A0B),
+                    start = Offset(w * 0.28f, h * 0.52f),
+                    end = Offset(w * 0.44f, h * 0.68f),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = Color(0xFF0A0A0B),
+                    start = Offset(w * 0.44f, h * 0.68f),
+                    end = Offset(w * 0.74f, h * 0.34f),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round,
+                )
+            } else {
+                drawCircle(
+                    color = color,
+                    radius = (this.size.minDimension - strokePx) / 2f,
+                    style = Stroke(width = strokePx, join = StrokeJoin.Round),
+                )
+            }
+        }
+    }
+}
+
+/** Tinted-fill, colored-border task chip for the all-day strip and month grid. */
+@Composable
+fun TaskChip(
+    task: Task,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    onToggle: (() -> Unit)? = null,
+) {
+    val accent = taskAccentColor(task.color)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .alpha(if (task.completed) 0.5f else 1f)
+            .clip(MaterialTheme.shapes.extraSmall)
+            .background(taskFillColor(task.color))
+            .border(if (compact) 0.75.dp else 1.dp, taskBorderColor(task.color), MaterialTheme.shapes.extraSmall)
+            .padding(horizontal = if (compact) 3.dp else 4.dp, vertical = 1.dp),
+    ) {
+        TaskCheckbox(
+            completed = task.completed,
+            color = accent,
+            size = if (compact) 9.dp else 11.dp,
+            onToggle = onToggle,
+        )
+        Spacer(Modifier.width(if (compact) 3.dp else 4.dp))
+        Text(
+            task.label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = if (task.completed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+            textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 private const val CENTER = Int.MAX_VALUE / 2

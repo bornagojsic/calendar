@@ -21,6 +21,8 @@ import android.os.Bundle
 import android.provider.CalendarContract
 import android.provider.CalendarContract.Calendars
 import at.bitfire.dav4jvm.ktor.exception.UnauthorizedException
+import dev.bornagojsic.calendar.data.TaskStore
+import dev.bornagojsic.calendar.reminders.TaskReminderScheduler
 import io.ktor.http.Url
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -80,6 +82,8 @@ class CalDavAccounts(private val context: Context) {
             .appendQueryParameter(Calendars.ACCOUNT_TYPE, account.type)
             .build()
         context.contentResolver.delete(uri, "${Calendars.ACCOUNT_NAME} = ? AND ${Calendars.ACCOUNT_TYPE} = ?", arrayOf(account.name, account.type))
+        TaskStore.get(context).removeAccount(account.name, account.type)
+        TaskReminderScheduler.scheduleNext(context)
         if (mine().isEmpty()) jobs.cancel(SYNC_JOB)
     }
 
@@ -138,7 +142,9 @@ class SyncAdapter(context: Context) : AbstractThreadedSyncAdapter(context, false
         val home = manager.getUserData(account, KEY_HOME) ?: return
         try {
             davClient(manager.getUserData(account, KEY_USER), manager.getPassword(account), Url(home)).use { client ->
-                val sync = CalDavSync(account, provider, client)
+                val sync = CalDavSync(account, provider, client, TaskStore.get(context)) {
+                    TaskReminderScheduler.scheduleNext(context)
+                }
                 runBlocking { sync.run(Url(home)) }
                 result.stats.numIoExceptions += sync.failedUploads
             }
