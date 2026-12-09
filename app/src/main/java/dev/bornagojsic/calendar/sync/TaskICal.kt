@@ -175,9 +175,12 @@ fun toTaskICal(row: TaskRow, stored: String?, floating: ZoneId = ZoneId.systemDe
         }
         if (row.due != null && row.reminderMinutes != null) {
             val trigger = if (row.dueAllDay) {
-                // Date-only tasks anchor reminders at 09:00 local time: DUE (local midnight) + (9h - reminderMinutes).
-                // Relative offset stays timezone-independent across devices while matching local 09:00 everywhere.
-                Trigger(ParameterList(listOf(Related.END)), Duration.ofHours(9).minusMinutes(row.reminderMinutes.toLong()))
+                // Date-only tasks anchor reminders at 09:00 local time; compute the exact offset from local midnight
+                // so DST transitions (8h spring-forward, 10h fall-back) still fire at local 09:00.
+                val date = row.due.atZone(ZoneOffset.UTC).toLocalDate()
+                val midnight = date.atStartOfDay(floating).toInstant()
+                val fireAt = date.atTime(9, 0).atZone(floating).toInstant().minusSeconds(row.reminderMinutes.toLong() * 60L)
+                Trigger(ParameterList(listOf(Related.END)), Duration.between(midnight, fireAt))
             } else {
                 Trigger(ParameterList(listOf(Related.END)), Duration.ofMinutes(-row.reminderMinutes.toLong()))
             }

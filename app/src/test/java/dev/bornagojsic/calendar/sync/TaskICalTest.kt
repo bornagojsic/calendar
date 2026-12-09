@@ -274,6 +274,18 @@ class TaskICalTest {
         // Parses identically on both Zagreb (UTC+1) and Tokyo (UTC+9) devices.
         assertEquals(0, parseTask(out, zagreb)!!.reminderMinutes)
         assertEquals(0, parseTask(out, ZoneId.of("Asia/Tokyo"))!!.reminderMinutes)
+
+        // Spring-forward (2027-03-28, 02:00 -> 03:00 in Europe/Zagreb): local 09:00 is 8h after midnight.
+        val spring = row.copy(due = LocalDate.of(2027, 3, 28).atStartOfDay(ZoneOffset.UTC).toInstant())
+        val springOut = toTaskICal(spring, null, zagreb)
+        assertTrue(springOut, "TRIGGER;RELATED=END:PT8H" in springOut)
+        assertEquals(0, parseTask(springOut, zagreb)!!.reminderMinutes)
+
+        // Fall-back (2027-10-31, 03:00 -> 02:00 in Europe/Zagreb): local 09:00 is 10h after midnight.
+        val autumn = row.copy(due = LocalDate.of(2027, 10, 31).atStartOfDay(ZoneOffset.UTC).toInstant())
+        val autumnOut = toTaskICal(autumn, null, zagreb)
+        assertTrue(autumnOut, "TRIGGER;RELATED=END:PT10H" in autumnOut)
+        assertEquals(0, parseTask(autumnOut, zagreb)!!.reminderMinutes)
     }
 
     @Test

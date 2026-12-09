@@ -416,11 +416,16 @@ class TaskStore private constructor(context: Context) {
         )
     }
 
-    /** True if the destination task of a cross-list move has uploaded (or no longer exists locally). */
-    fun isDeleteReady(deleteAfterTaskId: Long): Boolean {
+    /** True if [taskId] has no move dependency whose destination task is still un-uploaded. */
+    fun isTaskDeleteReady(taskId: Long): Boolean {
         val db = dbHelper.readableDatabase
-        return db.query("tasks", arrayOf("uploaded"), "_id = ?", arrayOf("$deleteAfterTaskId"), null, null, null)
-            .use { !it.moveToFirst() || it.getInt(0) != 0 }
+        val sql = """
+            SELECT 1 FROM tasks t
+            JOIN tasks d ON d._id = t.delete_after_task_id
+            WHERE t._id = ? AND d.uploaded = 0
+            LIMIT 1
+        """.trimIndent()
+        return db.rawQuery(sql, arrayOf("$taskId")).use { !it.moveToFirst() }
     }
 
     fun markUploaded(taskId: Long, syncId: String, uid: String, etag: String?, rawIcs: String) {

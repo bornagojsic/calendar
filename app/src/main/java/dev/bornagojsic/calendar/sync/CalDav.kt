@@ -342,8 +342,8 @@ class CalDavSync(
             etag = got.first ?: throw IOException("No ETag for $name")
         }
         if (rec.deleted) {
-            // Re-check move dependency at dispatch time in case a concurrent move turned a snapshotted row into a tombstone.
-            if (rec.deleteAfterTaskId != null && !store.isDeleteReady(rec.deleteAfterTaskId)) return
+            // Re-check current move dependency atomically at dispatch time (handles concurrent or chained moves).
+            if (!store.isTaskDeleteReady(taskId)) return
             if (name != null) {
                 val deleteEtag = if (uploaded) {
                     etag
