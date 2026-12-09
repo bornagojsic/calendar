@@ -13,6 +13,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.bornagojsic.calendar.data.CalendarRepository
 import dev.bornagojsic.calendar.data.CalendarInfo
+import dev.bornagojsic.calendar.data.TaskStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -21,6 +22,9 @@ import dev.bornagojsic.calendar.domain.Draft
 import dev.bornagojsic.calendar.domain.Event
 import dev.bornagojsic.calendar.domain.Prefs
 import dev.bornagojsic.calendar.domain.Source
+import dev.bornagojsic.calendar.domain.Task
+import dev.bornagojsic.calendar.domain.TaskDraft
+import dev.bornagojsic.calendar.domain.TaskList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -52,6 +56,7 @@ enum class ViewMode(val label: String, val days: Int) {
     THREE_DAY("3 days", 3),
     WEEK("Week", 7),
     MONTH("Month", 0),
+    TASKS("Tasks", 0),
 }
 
 private val VIEW_MODE = stringPreferencesKey("view_mode")
@@ -80,17 +85,32 @@ data class Editor(val draft: Draft, val source: Source?, val remindersEdited: Bo
 
 class CalendarViewModel(
     private val repo: CalendarRepository,
+    private val taskStore: TaskStore,
     private val settings: DataStore<Preferences>,
     private val caldav: CalDavAccounts,
+    private val onTaskRemindersChanged: () -> Unit = {},
+    private val onCancelTaskNotification: (Long) -> Unit = {},
 ) : ViewModel() {
     /** Every calendar on the device, hidden accounts included. null until the first query finishes. */
     val allCalendars = repo.calendars().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** Every synced CalDAV task list, hidden accounts included. */
+    val allTaskLists = taskStore.taskLists().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val hiddenAccounts = settings.data.map { it[HIDDEN_ACCOUNTS].orEmpty() }.distinctUntilChanged()
 
     /** Calendars outside hidden accounts. null until the first query finishes, so the UI can tell "loading" from "no calendars". */
     val calendars = combine(allCalendars.filterNotNull(), hiddenAccounts) { cals, hidden -> cals.filter { it.accountKey !in hidden } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** Task lists outside hidden accounts. */
+    val taskLists = combine(allTaskLists.filterNotNull(), hiddenAccounts) { lists, hidden -> lists.filter { it.accountKey !in hidden } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** All non-deleted tasks in visible lists outside hidden accounts (for TasksView). */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val allTasks = hiddenAccounts.flatMapLatest { hidden -> taskStore.allTasks(hidden, onlyVisible = true) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** Ids of calendars in hidden accounts, left out of views and search. */
     private val hiddenIds = combine(allCalendars.filterNotNull(), hiddenAccounts) { cals, hidden ->
@@ -233,6 +253,18 @@ class CalendarViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    /** Task matches for [query], or null while search is closed or blank. */
+    @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+    val taskResults = _query
+        .map { it?.trim().orEmpty() }
+        .distinctUntilChanged()
+        .debounce(250)
+        .let { combine(it, hiddenAccounts, ::Pair) }
+        .flatMapLatest { (q, hidden) ->
+            if (q.isEmpty()) flowOf(null) else taskStore.search(q, hidden)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     private val _date = MutableStateFlow(LocalDate.now())
 
     /** The date the current view is showing; drives the title, "today" and the month picker. */
@@ -240,6 +272,10 @@ class CalendarViewModel(
 
     fun setVisible(id: Long, visible: Boolean) {
         viewModelScope.launch { repo.setVisible(id, visible) }
+    }
+
+    fun setTaskListVisible(id: Long, visible: Boolean) {
+        viewModelScope.launch { taskStore.setListVisible(id, visible) }
     }
 
     fun setMode(mode: ViewMode) {
@@ -263,6 +299,96 @@ class CalendarViewModel(
                 hidden,
             )
         }.map { list -> list.filter { e -> e.days(zone).let { it.start <= range.endInclusive && it.endInclusive >= range.start } } }
+    }
+
+    /** Dated tasks whose due date falls in [first, last], in visible lists outside hidden accounts. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun tasks(first: LocalDate, last: LocalDate): Flow<List<Task>> {
+        val zone = ZoneId.systemDefault()
+        val range = first..last
+        return hiddenAccounts.flatMapLatest { hidden ->
+            taskStore.tasksInRange(
+                first.minusDays(1).atStartOfDay(zone).toInstant(),
+                last.plusDays(2).atStartOfDay(zone).toInstant(),
+                hidden,
+            )
+        }.map { list -> list.filter { t -> t.dueDate(zone)?.let { it in range } == true } }
+    }
+
+    private val _selectedTaskId = MutableStateFlow<Long?>(null)
+
+    /** The task whose detail sheet is open, updated live as it changes. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val selectedTask = _selectedTaskId
+        .flatMapLatest { id -> id?.let { taskStore.taskFlow(it) } ?: flowOf(null) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    fun selectTask(task: Task?) {
+        _selectedTaskId.value = task?.id
+    }
+
+    /** Shows the task a reminder notification points at. */
+    fun openTask(id: Long) {
+        viewModelScope.launch {
+            val task = taskStore.getTask(id) ?: return@launch
+            task.dueDate(ZoneId.systemDefault())?.let { _date.value = it }
+            _selectedTaskId.value = task.id
+        }
+    }
+
+    /** Active task composer/editor state; survives rotation. */
+    var taskEditor by mutableStateOf<TaskDraft?>(null)
+        private set
+
+    /** Opens the task composer for a new task. False when there is no writable CalDAV task list. */
+    fun createTask(dueDate: LocalDate? = null, preferredListId: Long? = null): Boolean {
+        val lists = taskLists.value.orEmpty().filter { it.writable }
+        val list = preferredListId?.let { id -> lists.find { it.id == id } }
+            ?: lists.firstOrNull { it.visible }
+            ?: lists.firstOrNull()
+            ?: return false
+        taskEditor = TaskDraft(listId = list.id, dueDate = dueDate)
+        return true
+    }
+
+    fun editTask(task: Task) {
+        _selectedTaskId.value = null
+        taskEditor = TaskDraft.of(task)
+    }
+
+    fun updateTaskDraft(draft: TaskDraft) {
+        if (writing) return
+        taskEditor = draft
+    }
+
+    fun closeTaskEditor() {
+        taskEditor = null
+    }
+
+    fun saveTask(onError: (Throwable) -> Unit) {
+        val draft = taskEditor ?: return
+        launchWrite(onError) {
+            taskStore.save(draft)
+            onTaskRemindersChanged()
+            if (taskEditor === draft) taskEditor = null
+        }
+    }
+
+    fun setTaskCompleted(task: Task, completed: Boolean, onError: (Throwable) -> Unit) {
+        launchWrite(onError) {
+            taskStore.setCompleted(task.id, completed)
+            if (completed) onCancelTaskNotification(task.id)
+            onTaskRemindersChanged()
+        }
+    }
+
+    fun deleteTask(task: Task, onError: (Throwable) -> Unit) {
+        launchWrite(onError) {
+            taskStore.delete(task.id)
+            onCancelTaskNotification(task.id)
+            onTaskRemindersChanged()
+            if (_selectedTaskId.value == task.id) _selectedTaskId.value = null
+        }
     }
 
     private val _selected = MutableStateFlow<Event?>(null)

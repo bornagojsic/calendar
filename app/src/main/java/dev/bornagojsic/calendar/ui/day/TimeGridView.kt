@@ -2,6 +2,7 @@ package dev.bornagojsic.calendar.ui.day
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,6 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -44,20 +47,27 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.bornagojsic.calendar.domain.BarItem
 import dev.bornagojsic.calendar.domain.Event
+import dev.bornagojsic.calendar.domain.GridItem
+import dev.bornagojsic.calendar.domain.Task
 import dev.bornagojsic.calendar.domain.hourAt
 import dev.bornagojsic.calendar.domain.hourTop
-import dev.bornagojsic.calendar.domain.layoutBars
-import dev.bornagojsic.calendar.domain.layoutDay
+import dev.bornagojsic.calendar.domain.layoutBarsWithTasks
+import dev.bornagojsic.calendar.domain.layoutDayWithTasks
 import dev.bornagojsic.calendar.domain.weekStart
 import dev.bornagojsic.calendar.ui.firstDayOfWeek
 import dev.bornagojsic.calendar.ui.DatePager
 import dev.bornagojsic.calendar.ui.EventChip
+import dev.bornagojsic.calendar.ui.TaskCheckbox
+import dev.bornagojsic.calendar.ui.TaskChip
+import dev.bornagojsic.calendar.ui.TaskLoader
 import dev.bornagojsic.calendar.ui.chipPitch
 import dev.bornagojsic.calendar.ui.EventLoader
 import dev.bornagojsic.calendar.ui.LocalPrefs
@@ -66,6 +76,9 @@ import dev.bornagojsic.calendar.ui.label
 import dev.bornagojsic.calendar.ui.rememberHourFormat
 import dev.bornagojsic.calendar.ui.rememberTimeFormat
 import dev.bornagojsic.calendar.ui.is24Hour
+import dev.bornagojsic.calendar.ui.taskAccentColor
+import dev.bornagojsic.calendar.ui.taskBorderColor
+import dev.bornagojsic.calendar.ui.taskFillColor
 import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -86,7 +99,10 @@ fun TimeGridView(
     date: LocalDate,
     onDate: (LocalDate) -> Unit,
     load: EventLoader,
+    loadTasks: TaskLoader,
     onEvent: (Event) -> Unit,
+    onTask: (Task) -> Unit,
+    onToggleTask: (Task) -> Unit,
     onSlot: (LocalDateTime) -> Unit,
 ) {
     // Week pages start on the week's first day; Day and 3-day pages start on the date they opened on.
@@ -115,14 +131,18 @@ fun TimeGridView(
         },
     ) { range ->
         val events by remember(range) { load(range.start, range.endInclusive) }.collectAsStateWithLifecycle(emptyList())
+        val tasks by remember(range) { loadTasks(range.start, range.endInclusive) }.collectAsStateWithLifecycle(emptyList())
         TimeGridPage(
             days = (0 until days).map { range.start.plusDays(it.toLong()) },
             events = events,
+            tasks = tasks,
             hourHeight = hourHeight.dp,
             full = full,
             scroll = scroll,
             now = now,
             onEvent = onEvent,
+            onTask = onTask,
+            onToggleTask = onToggleTask,
             onSlot = onSlot,
         )
     }
@@ -148,11 +168,14 @@ private fun Modifier.pinchToZoom(onZoom: (Float) -> Unit) = this.then(
 private fun TimeGridPage(
     days: List<LocalDate>,
     events: List<Event>,
+    tasks: List<Task>,
     hourHeight: Dp,
     full: IntRange,
     scroll: ScrollState,
     now: LocalTime,
     onEvent: (Event) -> Unit,
+    onTask: (Task) -> Unit,
+    onToggleTask: (Task) -> Unit,
     onSlot: (LocalDateTime) -> Unit,
 ) {
     val zone = ZoneId.systemDefault()
@@ -162,20 +185,26 @@ private fun TimeGridPage(
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.padding(start = gutter(), top = 4.dp, bottom = 4.dp)) {
             Row { days.forEach { day -> Box(Modifier.weight(1f)) { DayLabel(day, day == today) } } }
-            val bars = remember(events, days, zone) { layoutBars(events.filter { it.isBar }, days, zone) }
-            // Capped so a pile of all-day events can't squeeze out the time grid.
+            val bars = remember(events, tasks, days, zone) {
+                layoutBarsWithTasks(events.filter { it.isBar }, tasks.filter { it.due != null && it.dueAllDay }, days, zone)
+            }
+            // Capped so a pile of all-day events/tasks can't squeeze out the time grid.
             BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = 96.dp).verticalScroll(rememberScrollState())) {
                 val width = maxWidth / days.size
                 Box(Modifier.height(pitch * (bars.maxOfOrNull { it.slot + 1 } ?: 0)))
                 bars.forEach { b ->
-                    EventChip(
-                        b.event,
-                        Modifier
-                            .offset(x = width * b.startCol, y = pitch * b.slot + 2.dp)
-                            .width(width * (b.endCol - b.startCol + 1))
-                            .padding(horizontal = 1.dp)
-                            .clickable { onEvent(b.event) },
-                    )
+                    val barMod = Modifier
+                        .offset(x = width * b.startCol, y = pitch * b.slot + 2.dp)
+                        .width(width * (b.endCol - b.startCol + 1))
+                        .padding(horizontal = 1.dp)
+                    when (val item = b.item) {
+                        is BarItem.EventBar -> EventChip(item.event, barMod.clickable { onEvent(item.event) })
+                        is BarItem.TaskBar -> TaskChip(
+                            task = item.task,
+                            modifier = barMod.clickable { onTask(item.task) },
+                            onToggle = if (item.task.writable) ({ onToggleTask(item.task) }) else null,
+                        )
+                    }
                 }
             }
         }
@@ -187,7 +216,7 @@ private fun TimeGridPage(
                     Modifier
                         .weight(1f)
                         .height(hourHeight * hourTop(24f, full))
-                        // Tap an empty slot: new event at that hour. Event blocks consume their own taps.
+                        // Tap an empty slot: new event at that hour. Event and task blocks consume their own taps.
                         .pointerInput(day, hourHeight, full) {
                             detectTapGestures { onSlot(day.atTime(hourAt(it.y / hourHeight.toPx(), full), 0)) }
                         }
@@ -199,16 +228,20 @@ private fun TimeGridPage(
                             }
                         },
                 ) {
-                    layoutDay(events, day, zone).forEach { p ->
+                    layoutDayWithTasks(events, tasks, day, zone).forEach { p ->
                         val width = maxWidth / p.cols
                         val top = hourTop(p.startMin / 60f, full)
-                        EventBlock(
-                            p.event,
-                            Modifier
-                                .offset(x = width * p.col, y = hourHeight * top)
-                                .size(width, hourHeight * (hourTop(p.endMin / 60f, full) - top))
-                                .clickable { onEvent(p.event) },
-                        )
+                        val blockMod = Modifier
+                            .offset(x = width * p.col, y = hourHeight * top)
+                            .size(width, hourHeight * (hourTop(p.endMin / 60f, full) - top))
+                        when (val item = p.item) {
+                            is GridItem.EventItem -> EventBlock(item.event, blockMod.clickable { onEvent(item.event) })
+                            is GridItem.TaskItem -> TaskBlock(
+                                task = item.task,
+                                modifier = blockMod.clickable { onTask(item.task) },
+                                onToggle = if (item.task.writable) ({ onToggleTask(item.task) }) else null,
+                            )
+                        }
                     }
                     if (day == today) NowLine(hourHeight * hourTop(now.toSecondOfDay() / 3600f, full))
                 }
@@ -282,6 +315,39 @@ private fun EventBlock(event: Event, modifier: Modifier) {
             fontFamily = FontFamily.Monospace,
             color = Color.White.copy(alpha = 0.8f),
             maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun TaskBlock(task: Task, modifier: Modifier, onToggle: (() -> Unit)?) {
+    val accent = taskAccentColor(task.color)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .padding(1.dp)
+            .alpha(if (task.completed) 0.5f else 1f)
+            .clip(MaterialTheme.shapes.extraSmall)
+            .background(taskFillColor(task.color))
+            .border(1.dp, taskBorderColor(task.color), MaterialTheme.shapes.extraSmall)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+    ) {
+        TaskCheckbox(
+            completed = task.completed,
+            color = accent,
+            size = 11.dp,
+            label = task.label,
+            onToggle = onToggle,
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            task.label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = if (task.completed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+            textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
