@@ -336,6 +336,7 @@ private fun TaskBlock(task: Task, modifier: Modifier, onToggle: (() -> Unit)?) {
             completed = task.completed,
             color = accent,
             size = 11.dp,
+            label = task.label,
             onToggle = onToggle,
         )
         Spacer(Modifier.width(4.dp))

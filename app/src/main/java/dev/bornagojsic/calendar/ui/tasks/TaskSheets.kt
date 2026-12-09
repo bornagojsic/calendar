@@ -278,6 +278,7 @@ fun TaskDetailSheet(
                     completed = task.completed,
                     color = accent,
                     size = 22.dp,
+                    label = task.label,
                     modifier = Modifier.padding(top = 4.dp, end = 14.dp).size(28.dp),
                     onToggle = if (task.writable) ({ onToggleCompleted(task) }) else null,
                 )

@@ -243,11 +243,27 @@ class CalDavSync(
         val local = store.listsForAccount(account.name, account.type)
         if (complete) local.filterKeys { url -> remote.none { it.url.toString() == url } }
             .forEach { (_, list) -> store.deleteList(list.id) }
-        for (cal in remote) {
+        val entries = remote.map { cal ->
             val known = local[cal.url.toString()]
             val id = store.upsertList(account.name, account.type, cal.url.toString(), cal.name, cal.color ?: DEFAULT_COLOR, cal.writable)
+            Triple(cal, id, known?.ctag)
+        }
+        // Pass 1: push creates/updates across all lists first so cross-list move destinations upload before source deletes run.
+        val pushedAny = HashMap<Long, Boolean>()
+        for ((cal, id, _) in entries) {
             try {
-                syncTasks(store, id, cal.url, known?.ctag)
+                pushedAny[id] = pushTasks(store, id, cal.url, includeDeletes = false, includeNonDeletes = true)
+            } catch (e: Exception) {
+                if (e is UnauthorizedException || e is OriginRefusedException || e is CancellationException) throw e
+                android.util.Log.w("CalDavSync", "Upload pass for task list ${cal.url} failed", e)
+                failedUploads++
+            }
+        }
+        // Pass 2: push eligible deletes (unblocked once destination upload succeeds) and pull remote changes.
+        for ((cal, id, ctag) in entries) {
+            try {
+                val pushedDeletes = pushTasks(store, id, cal.url, includeDeletes = true, includeNonDeletes = false)
+                pullTasks(store, id, cal.url, ctag, pushed = (pushedAny[id] == true) || pushedDeletes)
             } catch (e: Exception) {
                 if (e is UnauthorizedException || e is OriginRefusedException || e is CancellationException) throw e
                 android.util.Log.w("CalDavSync", "Sync of task list ${cal.url} failed", e)
@@ -256,9 +272,8 @@ class CalDavSync(
         }
     }
 
-    private suspend fun syncTasks(store: TaskStore, listId: Long, url: Url, ctag: String?) {
+    private suspend fun pullTasks(store: TaskStore, listId: Long, url: Url, ctag: String?, pushed: Boolean) {
         val dav = DavCalendar(client, url)
-        val pushed = pushTasks(store, listId, url)
         val newCtag = dav.propfind(0, CalDAV.GetCTag).responses().firstOrNull()?.get(GetCTag::class.java)?.cTag
         if (!pushed && newCtag != null && newCtag == ctag) return
 
@@ -287,8 +302,14 @@ class CalDavSync(
         if (complete && missing.isEmpty()) store.updateListCtag(listId, newCtag)
     }
 
-    private suspend fun pushTasks(store: TaskStore, listId: Long, url: Url): Boolean {
-        val dirty = store.dirtyTasks(listId)
+    private suspend fun pushTasks(
+        store: TaskStore,
+        listId: Long,
+        url: Url,
+        includeDeletes: Boolean,
+        includeNonDeletes: Boolean,
+    ): Boolean {
+        val dirty = store.dirtyTasks(listId, includeDeletes = includeDeletes, includeNonDeletes = includeNonDeletes)
         dirty.forEach { rec ->
             try {
                 pushTask(store, listId, url, rec.id)
@@ -308,24 +329,35 @@ class CalDavSync(
         store.markUploading(taskId)
         val rec = store.getSyncRecord(taskId) ?: return
         val name = rec.syncId
-        val uploaded = rec.rawIcs != null
+        val uploaded = rec.uploaded
         var etag = rec.etag
         if (uploaded && name != null && etag == null) {
             val got = fetch(url, name) ?: return store.hardDeleteTask(taskId)
             if (got.second != rec.rawIcs) {
-                if (rec.deleted) store.hardDeleteTask(taskId)
+                if (rec.deleted) parseTask(got.second)?.let { store.upsertSyncedTask(listId, name, got.first, got.second, it, force = true) }
+                    ?: store.hardDeleteTask(taskId)
                 else parseTask(got.second)?.let { store.upsertSyncedTask(listId, name, got.first, got.second, it, force = true) }
                 return
             }
             etag = got.first ?: throw IOException("No ETag for $name")
         }
-        val ifMatch = etag?.let { headersOf(HttpHeaders.IfMatch, QuotedStringUtils.asQuotedString(it)) }
         if (rec.deleted) {
-            if (name != null) try {
-                DavResource(client, member(url, name)).delete(ifMatch) {}
-            } catch (_: NotFoundException) {
-            } catch (_: PreconditionFailedException) {
-                // Changed on the server since: the next pull brings the server's copy back.
+            if (name != null) {
+                // If deleted while its first PUT was in flight (uploaded == false), probe first to obtain an ETag if created.
+                val deleteEtag = etag ?: if (!uploaded) fetch(url, name)?.first else null
+                if (uploaded || deleteEtag != null) {
+                    val ifMatch = deleteEtag?.let { headersOf(HttpHeaders.IfMatch, QuotedStringUtils.asQuotedString(it)) }
+                    try {
+                        DavResource(client, member(url, name)).delete(ifMatch) {}
+                    } catch (_: NotFoundException) {
+                    } catch (_: PreconditionFailedException) {
+                        // Changed on the server since: server wins; restore the server's copy immediately.
+                        val got = fetch(url, name)
+                        if (got == null) store.hardDeleteTask(taskId)
+                        else parseTask(got.second)?.let { store.upsertSyncedTask(listId, name, got.first, got.second, it, force = true) }
+                        return
+                    }
+                }
             }
             store.hardDeleteTask(taskId)
             return

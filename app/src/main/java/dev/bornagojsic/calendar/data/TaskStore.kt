@@ -43,7 +43,11 @@ data class SyncTaskRecord(
     val syncId: String?,
     val etag: String?,
     val rawIcs: String?,
+    val dirty: Int,
     val deleted: Boolean,
+    val uploaded: Boolean,
+    val deleteAfterTaskId: Long?,
+    val snoozedUntil: Long?,
 ) {
     fun toRow(uidOverride: String = uid) = TaskRow(
         uid = uidOverride,
@@ -100,6 +104,31 @@ class TaskStore private constructor(context: Context) {
     /** All open, non-deleted tasks that have both a due instant and a reminder. */
     fun tasksWithReminders(): List<Task> = queryTasks(onlyOpenWithReminder = true, onlyVisible = false)
 
+    /** Open, non-deleted tasks with a pending snooze timestamp. */
+    fun snoozedTasks(): List<Pair<Task, Long>> {
+        val db = dbHelper.readableDatabase
+        val sql = """
+            SELECT t._id, t.list_id, l.name, l.color, l.writable, t.uid, t.title, t.notes,
+                   t.due, t.due_all_day, t.timezone, t.completed, t.completed_at, t.reminder_minutes,
+                   t.snoozed_until
+            FROM tasks t
+            JOIN task_lists l ON l._id = t.list_id
+            WHERE t.deleted = 0 AND t.completed = 0 AND t.snoozed_until IS NOT NULL
+        """.trimIndent()
+        return db.rawQuery(sql, null).use { c ->
+            buildList { while (c.moveToNext()) add(c.toTask() to c.getLong(14)) }
+        }
+    }
+
+    /** Persists or clears a local snooze time without marking the task dirty for CalDAV sync. */
+    fun setSnoozedUntil(id: Long, untilMillis: Long?) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            if (untilMillis == null) putNull("snoozed_until") else put("snoozed_until", untilMillis)
+        }
+        db.update("tasks", values, "_id = ?", arrayOf("$id"))
+    }
+
     suspend fun setListVisible(id: Long, visible: Boolean) = withContext(Dispatchers.IO) {
         val db = dbHelper.writableDatabase
         db.update(
@@ -111,12 +140,16 @@ class TaskStore private constructor(context: Context) {
         notifyChanged()
     }
 
-    /** Creates or updates a task. Moving across lists creates a new task in the target list and marks the old one deleted. */
+    /**
+     * Creates or updates a task. Moving across lists copies `raw_ics` to preserve unmapped CalDAV properties
+     * while keeping `uploaded = 0`, and defers deleting the source until the destination upload succeeds.
+     * Throws if an edited task was already deleted by sync.
+     */
     suspend fun save(draft: TaskDraft): Long = withContext(Dispatchers.IO) {
         val db = dbHelper.writableDatabase
         val dueMillis = draft.dueInstant()?.toEpochMilli()
         val dueAllDay = if (draft.dueAllDay) 1 else 0
-        val zoneId = if (draft.dueDate == null || draft.dueAllDay) "UTC" else draft.zone.id
+        val zoneId = if (draft.dueDate == null || draft.dueAllDay) "UTC" else draft.effectiveZone().id
         val reminder = if (draft.dueDate == null) null else draft.reminderMinutes
 
         val id = draft.id
@@ -134,10 +167,12 @@ class TaskStore private constructor(context: Context) {
                 if (reminder == null) putNull("reminder_minutes") else put("reminder_minutes", reminder)
                 put("dirty", DIRTY_LOCAL)
                 put("deleted", 0)
+                put("uploaded", 0)
             }
             db.insertOrThrow("tasks", null, values)
         } else {
-            val existing = querySyncRecord(id) ?: return@withContext id
+            val existing = querySyncRecord(id)?.takeIf { !it.deleted }
+                ?: throw IllegalStateException("Task no longer exists")
             if (existing.listId != draft.listId) {
                 db.beginTransaction()
                 try {
@@ -152,22 +187,29 @@ class TaskStore private constructor(context: Context) {
                         put("completed", if (existing.completed) 1 else 0)
                         if (existing.completedAt == null) putNull("completed_at") else put("completed_at", existing.completedAt.toEpochMilli())
                         if (reminder == null) putNull("reminder_minutes") else put("reminder_minutes", reminder)
+                        if (existing.rawIcs == null) putNull("raw_ics") else put("raw_ics", existing.rawIcs)
                         put("dirty", DIRTY_LOCAL)
                         put("deleted", 0)
+                        put("uploaded", 0)
+                        if (existing.snoozedUntil == null) putNull("snoozed_until") else put("snoozed_until", existing.snoozedUntil)
                     }
                     val newId = db.insertOrThrow("tasks", null, values)
-                    if (existing.rawIcs == null) {
-                        db.delete("tasks", "_id = ?", arrayOf("$id"))
-                    } else {
-                        db.update(
+                    if (existing.mayExistOnServer) {
+                        val updated = db.update(
                             "tasks",
                             ContentValues().apply {
                                 put("deleted", 1)
                                 put("dirty", DIRTY_LOCAL)
+                                put("delete_after_task_id", newId)
+                                putNull("snoozed_until")
                             },
-                            "_id = ?",
+                            "_id = ? AND deleted = 0",
                             arrayOf("$id"),
                         )
+                        if (updated == 0) throw IllegalStateException("Task no longer exists")
+                    } else {
+                        val removed = db.delete("tasks", "_id = ? AND deleted = 0", arrayOf("$id"))
+                        if (removed == 0) throw IllegalStateException("Task no longer exists")
                     }
                     db.setTransactionSuccessful()
                     newId
@@ -183,8 +225,10 @@ class TaskStore private constructor(context: Context) {
                     put("timezone", zoneId)
                     if (reminder == null) putNull("reminder_minutes") else put("reminder_minutes", reminder)
                     put("dirty", DIRTY_LOCAL)
+                    putNull("snoozed_until")
                 }
-                db.update("tasks", values, "_id = ?", arrayOf("$id"))
+                val updated = db.update("tasks", values, "_id = ? AND deleted = 0", arrayOf("$id"))
+                if (updated == 0) throw IllegalStateException("Task no longer exists")
                 id
             }
         }
@@ -192,15 +236,25 @@ class TaskStore private constructor(context: Context) {
         savedId
     }
 
-    /** Marks a task completed or incomplete; callable synchronously from BroadcastReceiver or via coroutine. */
+    /** Marks a task completed or incomplete; rejects read-only lists without marking dirty. */
     fun setCompletedSync(id: Long, completed: Boolean): Boolean {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("completed", if (completed) 1 else 0)
-            if (completed) put("completed_at", System.currentTimeMillis()) else putNull("completed_at")
+            if (completed) {
+                put("completed_at", System.currentTimeMillis())
+                putNull("snoozed_until")
+            } else {
+                putNull("completed_at")
+            }
             put("dirty", DIRTY_LOCAL)
         }
-        val updated = db.update("tasks", values, "_id = ? AND deleted = 0", arrayOf("$id")) > 0
+        val updated = db.update(
+            "tasks",
+            values,
+            "_id = ? AND deleted = 0 AND list_id IN (SELECT _id FROM task_lists WHERE writable = 1)",
+            arrayOf("$id"),
+        ) > 0
         if (updated) notifyChanged()
         return updated
     }
@@ -212,7 +266,7 @@ class TaskStore private constructor(context: Context) {
     suspend fun delete(id: Long) = withContext(Dispatchers.IO) {
         val db = dbHelper.writableDatabase
         val existing = querySyncRecord(id) ?: return@withContext
-        if (existing.rawIcs == null) {
+        if (!existing.mayExistOnServer) {
             db.delete("tasks", "_id = ?", arrayOf("$id"))
         } else {
             db.update(
@@ -220,6 +274,7 @@ class TaskStore private constructor(context: Context) {
                 ContentValues().apply {
                     put("deleted", 1)
                     put("dirty", DIRTY_LOCAL)
+                    putNull("snoozed_until")
                 },
                 "_id = ?",
                 arrayOf("$id"),
@@ -251,8 +306,15 @@ class TaskStore private constructor(context: Context) {
 
     fun upsertList(accountName: String, accountType: String, url: String, name: String, color: Int, writable: Boolean): Long {
         val db = dbHelper.writableDatabase
-        val existing = db.query("task_lists", arrayOf("_id"), "url = ?", arrayOf(url), null, null, null)
-            .use { if (it.moveToFirst()) it.getLong(0) else null }
+        val existing = db.query(
+            "task_lists",
+            arrayOf("_id"),
+            "account_name = ? AND account_type = ? AND url = ?",
+            arrayOf(accountName, accountType, url),
+            null,
+            null,
+            null,
+        ).use { if (it.moveToFirst()) it.getLong(0) else null }
         val values = ContentValues().apply {
             put("name", name)
             put("color", color)
@@ -294,12 +356,23 @@ class TaskStore private constructor(context: Context) {
         notifyChanged()
     }
 
-    fun dirtyTasks(listId: Long): List<SyncTaskRecord> {
+    /**
+     * Dirty/deleted tasks eligible for upload in [listId].
+     * Source deletions from a cross-list move stay ineligible while their destination task is not yet uploaded.
+     */
+    fun dirtyTasks(listId: Long, includeDeletes: Boolean = true, includeNonDeletes: Boolean = true): List<SyncTaskRecord> {
         val db = dbHelper.readableDatabase
+        val filter = when {
+            includeDeletes && includeNonDeletes -> "(dirty != 0 OR deleted = 1)"
+            includeNonDeletes -> "dirty != 0 AND deleted = 0"
+            includeDeletes -> "deleted = 1"
+            else -> return emptyList()
+        }
+        val ready = "(delete_after_task_id IS NULL OR NOT EXISTS (SELECT 1 FROM tasks d WHERE d._id = tasks.delete_after_task_id AND d.uploaded = 0))"
         return db.query(
             "tasks",
             SYNC_COLUMNS,
-            "list_id = ? AND (dirty != 0 OR deleted = 1)",
+            "list_id = ? AND $filter AND $ready",
             arrayOf("$listId"),
             null,
             null,
@@ -343,6 +416,7 @@ class TaskStore private constructor(context: Context) {
                     put("uid", uid)
                     if (etag == null) putNull("etag") else put("etag", etag)
                     put("raw_ics", rawIcs)
+                    put("uploaded", 1)
                 },
                 "_id = ?",
                 arrayOf("$taskId"),
@@ -361,13 +435,13 @@ class TaskStore private constructor(context: Context) {
         notifyChanged()
     }
 
-    /** Map of sync_id -> (row id, etag) for tasks that have been synced with the server. */
+    /** Map of sync_id to (row id, etag) for tasks already uploaded to the server. */
     fun syncedTasks(listId: Long): Map<String, Pair<Long, String?>> {
         val db = dbHelper.readableDatabase
         return db.query(
             "tasks",
             arrayOf("_id", "sync_id", "etag"),
-            "list_id = ? AND sync_id IS NOT NULL AND raw_ics IS NOT NULL",
+            "list_id = ? AND sync_id IS NOT NULL AND uploaded = 1",
             arrayOf("$listId"),
             null,
             null,
@@ -379,19 +453,21 @@ class TaskStore private constructor(context: Context) {
         }
     }
 
+    /**
+     * Applies a downloaded server copy. Unless [force], the update is guarded atomically by `dirty = 0 AND deleted = 0`
+     * so concurrent UI edits, completions, or deletes are never overwritten.
+     */
     fun upsertSyncedTask(listId: Long, syncId: String, etag: String?, rawIcs: String, row: TaskRow, force: Boolean = false) {
         val db = dbHelper.writableDatabase
-        val existing = db.query(
+        val existingId = db.query(
             "tasks",
-            arrayOf("_id", "dirty"),
+            arrayOf("_id"),
             "list_id = ? AND sync_id = ?",
             arrayOf("$listId", syncId),
             null,
             null,
             null,
-        ).use { if (it.moveToFirst()) it.getLong(0) to it.getInt(1) else null }
-
-        if (existing != null && existing.second != DIRTY_CLEAN && !force) return
+        ).use { if (it.moveToFirst()) it.getLong(0) else null }
 
         val values = ContentValues().apply {
             put("list_id", listId)
@@ -409,13 +485,18 @@ class TaskStore private constructor(context: Context) {
             put("raw_ics", rawIcs)
             put("dirty", DIRTY_CLEAN)
             put("deleted", 0)
+            put("uploaded", 1)
+            putNull("delete_after_task_id")
+            if (row.completed) putNull("snoozed_until")
         }
-        if (existing != null) {
-            db.update("tasks", values, "_id = ?", arrayOf("${existing.first}"))
+        val changed = if (existingId != null) {
+            val where = if (force) "_id = ?" else "_id = ? AND dirty = $DIRTY_CLEAN AND deleted = 0"
+            db.update("tasks", values, where, arrayOf("$existingId")) > 0
         } else {
             db.insertOrThrow("tasks", null, values)
+            true
         }
-        notifyChanged()
+        if (changed) notifyChanged()
     }
 
     fun hardDeleteTask(id: Long) {
@@ -425,6 +506,8 @@ class TaskStore private constructor(context: Context) {
     }
 
     // ---- Internal queries ----
+
+    private val SyncTaskRecord.mayExistOnServer get() = uploaded || syncId != null || dirty == DIRTY_UPLOADING
 
     private fun queryLists(): List<TaskList> {
         val db = dbHelper.readableDatabase
@@ -554,13 +637,18 @@ class TaskStore private constructor(context: Context) {
         syncId = getStringOrNull(11),
         etag = getStringOrNull(12),
         rawIcs = getStringOrNull(13),
-        deleted = getInt(14) != 0,
+        dirty = getInt(14),
+        deleted = getInt(15) != 0,
+        uploaded = getInt(16) != 0,
+        deleteAfterTaskId = getLongOrNull(17),
+        snoozedUntil = getLongOrNull(18),
     )
 
     companion object {
         private val SYNC_COLUMNS = arrayOf(
             "_id", "list_id", "uid", "title", "notes", "due", "due_all_day", "timezone",
-            "completed", "completed_at", "reminder_minutes", "sync_id", "etag", "raw_ics", "deleted",
+            "completed", "completed_at", "reminder_minutes", "sync_id", "etag", "raw_ics",
+            "dirty", "deleted", "uploaded", "delete_after_task_id", "snoozed_until",
         )
 
         @Volatile
@@ -572,10 +660,11 @@ class TaskStore private constructor(context: Context) {
     }
 }
 
-private class TaskDbHelper(context: Context) : SQLiteOpenHelper(context, "tasks.db", null, 1) {
-    override fun onConfigure(db: SQLiteDatabase) {
-        super.onConfigure(db)
-        db.setForeignKeyConstraintsEnabled(true)
+private class TaskDbHelper(context: Context) : SQLiteOpenHelper(context, "tasks.db", null, 2) {
+    // Enable foreign keys in onOpen (not onConfigure) so onUpgrade can rebuild task_lists without cascading deletes.
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) db.setForeignKeyConstraintsEnabled(true)
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -585,12 +674,13 @@ private class TaskDbHelper(context: Context) : SQLiteOpenHelper(context, "tasks.
                 _id INTEGER PRIMARY KEY AUTOINCREMENT,
                 account_name TEXT NOT NULL,
                 account_type TEXT NOT NULL,
-                url TEXT NOT NULL UNIQUE,
+                url TEXT NOT NULL,
                 name TEXT NOT NULL,
                 color INTEGER NOT NULL,
                 writable INTEGER NOT NULL DEFAULT 1,
                 visible INTEGER NOT NULL DEFAULT 1,
-                ctag TEXT
+                ctag TEXT,
+                UNIQUE(account_name, account_type, url)
             )
             """.trimIndent()
         )
@@ -613,6 +703,9 @@ private class TaskDbHelper(context: Context) : SQLiteOpenHelper(context, "tasks.
                 raw_ics TEXT,
                 dirty INTEGER NOT NULL DEFAULT 0,
                 deleted INTEGER NOT NULL DEFAULT 0,
+                uploaded INTEGER NOT NULL DEFAULT 0,
+                delete_after_task_id INTEGER,
+                snoozed_until INTEGER,
                 UNIQUE(list_id, sync_id)
             )
             """.trimIndent()
@@ -622,7 +715,40 @@ private class TaskDbHelper(context: Context) : SQLiteOpenHelper(context, "tasks.
         db.execSQL("CREATE INDEX idx_tasks_dirty ON tasks(dirty, deleted)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            // Rebuild task_lists to scope uniqueness to (account_name, account_type, url) while preserving _id values.
+            db.execSQL(
+                """
+                CREATE TABLE task_lists_v2 (
+                    _id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_name TEXT NOT NULL,
+                    account_type TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    color INTEGER NOT NULL,
+                    writable INTEGER NOT NULL DEFAULT 1,
+                    visible INTEGER NOT NULL DEFAULT 1,
+                    ctag TEXT,
+                    UNIQUE(account_name, account_type, url)
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                INSERT INTO task_lists_v2 (_id, account_name, account_type, url, name, color, writable, visible, ctag)
+                SELECT _id, account_name, account_type, url, name, color, writable, visible, ctag FROM task_lists
+                """.trimIndent()
+            )
+            db.execSQL("DROP TABLE task_lists")
+            db.execSQL("ALTER TABLE task_lists_v2 RENAME TO task_lists")
+
+            db.execSQL("ALTER TABLE tasks ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE tasks ADD COLUMN delete_after_task_id INTEGER")
+            db.execSQL("ALTER TABLE tasks ADD COLUMN snoozed_until INTEGER")
+            db.execSQL("UPDATE tasks SET uploaded = 1 WHERE raw_ics IS NOT NULL")
+        }
+    }
 }
 
 private fun Cursor.getLongOrNull(index: Int): Long? = if (isNull(index)) null else getLong(index)

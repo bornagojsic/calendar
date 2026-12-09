@@ -145,4 +145,160 @@ class TaskICalTest {
         assertNull(parsed.due)
         assertNull(parsed.reminderMinutes)
     }
+
+    @Test
+    fun dropsDurationWhenAddingDueDate() {
+        val stored = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VTODO
+            UID:dur-1
+            DTSTAMP:20261201T000000Z
+            DTSTART:20261207T090000Z
+            DURATION:PT2H
+            SUMMARY:Timed duration task
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val parsed = parseTask(stored, zagreb)!!
+        val out = toTaskICal(parsed.copy(due = Instant.parse("2026-12-07T15:00:00Z"), dueAllDay = false, zone = "UTC"), stored, zagreb)
+        assertTrue(out, "DUE:20261207T150000Z" in out)
+        assertFalse(out, "DURATION:" in out)
+    }
+
+    @Test
+    fun retainsVTimeZoneForCopiedDtStartOnUndatedTask() {
+        val stored = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VTIMEZONE
+            TZID:Europe/Zagreb
+            BEGIN:STANDARD
+            DTSTART:19701025T030000
+            TZOFFSETFROM:+0200
+            TZOFFSETTO:+0100
+            END:STANDARD
+            END:VTIMEZONE
+            BEGIN:VTODO
+            UID:tz-1
+            DTSTAMP:20261201T000000Z
+            DTSTART;TZID=Europe/Zagreb:20261207T090000
+            SUMMARY:Start only
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val parsed = parseTask(stored, zagreb)!!
+        val out = toTaskICal(parsed.copy(title = "Start only edited"), stored, zagreb)
+        assertTrue(out, "DTSTART;TZID=Europe/Zagreb:20261207T090000" in out)
+        assertTrue(out, "BEGIN:VTIMEZONE" in out)
+        assertTrue(out, "TZID:Europe/Zagreb" in out)
+    }
+
+    @Test
+    fun preservesRecurrenceOverridesOnUpload() {
+        val stored = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VTODO
+            UID:rec-1
+            DTSTAMP:20261201T000000Z
+            DUE:20261207T100000Z
+            RRULE:FREQ=WEEKLY
+            SUMMARY:Weekly report
+            END:VTODO
+            BEGIN:VTODO
+            UID:rec-1
+            DTSTAMP:20261201T000000Z
+            RECURRENCE-ID:20261214T100000Z
+            DUE:20261215T100000Z
+            SUMMARY:Weekly report (moved)
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val parsed = parseTask(stored, zagreb)!!
+        assertEquals("Weekly report", parsed.title)
+        val out = toTaskICal(parsed.copy(title = "Weekly report v2"), stored, zagreb)
+        assertTrue(out, "RECURRENCE-ID:20261214T100000Z" in out)
+        assertTrue(out, "Weekly report (moved)" in out)
+    }
+
+    @Test
+    fun readsStartRelativeAlarmAgainstDtStart() {
+        val ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VTODO
+            UID:start-alarm
+            DTSTAMP:20261201T000000Z
+            DTSTART:20261207T090000Z
+            DUE:20261207T170000Z
+            SUMMARY:Work block
+            BEGIN:VALARM
+            ACTION:DISPLAY
+            DESCRIPTION:Work block
+            TRIGGER:-PT10M
+            END:VALARM
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val parsed = parseTask(ics, zagreb)!!
+        // 08:50Z is 490 minutes before 17:00Z due time.
+        assertEquals(490, parsed.reminderMinutes)
+    }
+
+    @Test
+    fun dateOnlyReminderUsesConsistentNineAmUtcTrigger() {
+        val row = TaskRow(
+            uid = "date-rem",
+            title = "Buy milk",
+            notes = "",
+            due = LocalDate.of(2026, 12, 7).atStartOfDay(ZoneOffset.UTC).toInstant(),
+            dueAllDay = true,
+            zone = "UTC",
+            completed = false,
+            completedAt = null,
+            reminderMinutes = 0,
+        )
+        // 09:00 Europe/Zagreb (UTC+1) = 08:00Z
+        val out = toTaskICal(row, null, zagreb)
+        assertTrue(out, "20261207T080000Z" in out)
+        val parsed = parseTask(out, zagreb)!!
+        assertEquals(0, parsed.reminderMinutes)
+    }
+
+    @Test
+    fun preservesUnmappedEmailAlarmOnEdit() {
+        val stored = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VTODO
+            UID:email-alarm
+            DTSTAMP:20261201T000000Z
+            DUE:20261207T140000Z
+            SUMMARY:Submit paper
+            BEGIN:VALARM
+            ACTION:EMAIL
+            DESCRIPTION:Reminder
+            SUMMARY:Submit paper
+            TRIGGER;RELATED=END:-PT30M
+            END:VALARM
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val parsed = parseTask(stored, zagreb)!!
+        assertNull(parsed.reminderMinutes)
+        val out = toTaskICal(parsed.copy(title = "Submit final paper", reminderMinutes = 10), stored, zagreb)
+        assertTrue(out, "ACTION:EMAIL" in out)
+        assertTrue(out, "ACTION:DISPLAY" in out)
+    }
 }

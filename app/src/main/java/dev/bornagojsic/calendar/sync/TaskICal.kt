@@ -8,6 +8,7 @@ import net.fortuna.ical4j.model.ParameterList
 import net.fortuna.ical4j.model.Property
 import net.fortuna.ical4j.model.TimeZoneRegistryFactory
 import net.fortuna.ical4j.model.component.VAlarm
+import net.fortuna.ical4j.model.component.VTimeZone
 import net.fortuna.ical4j.model.component.VToDo
 import net.fortuna.ical4j.model.parameter.Related
 import net.fortuna.ical4j.model.parameter.TzId
@@ -15,6 +16,7 @@ import net.fortuna.ical4j.model.property.Action
 import net.fortuna.ical4j.model.property.Completed
 import net.fortuna.ical4j.model.property.Description
 import net.fortuna.ical4j.model.property.DtStamp
+import net.fortuna.ical4j.model.property.DtStart
 import net.fortuna.ical4j.model.property.Due
 import net.fortuna.ical4j.model.property.PercentComplete
 import net.fortuna.ical4j.model.property.ProdId
@@ -33,7 +35,6 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.temporal.Temporal
-import java.time.temporal.TemporalAmount
 import kotlin.jvm.optionals.getOrNull
 
 /** Parsed/serializable fields of a single CalDAV VTODO. */
@@ -55,9 +56,12 @@ private val TASK_MAPPED = setOf(
     Property.DUE, Property.STATUS, Property.COMPLETED, Property.PERCENT_COMPLETE,
 )
 
-/** Parses the first VTODO from an iCalendar string, or null if none is present. */
+/** Parses the master VTODO (without RECURRENCE-ID, falling back to the first VTODO) from an iCalendar string. */
 fun parseTask(ics: String, floating: ZoneId = ZoneId.systemDefault()): TaskRow? {
-    val todo = CalendarBuilder().build(StringReader(ics)).getComponents<VToDo>(Component.VTODO).firstOrNull() ?: return null
+    val todos = CalendarBuilder().build(StringReader(ics)).getComponents<VToDo>(Component.VTODO)
+    val todo = todos.firstOrNull { it.getProperty<Property>(Property.RECURRENCE_ID).isEmpty }
+        ?: todos.firstOrNull()
+        ?: return null
     val uid = todo.text(Property.UID) ?: return null
     val dueProp = todo.getProperty<Due<Temporal>>(Property.DUE).getOrNull()
     val dueDate = dueProp?.date
@@ -67,11 +71,17 @@ fun parseTask(ics: String, floating: ZoneId = ZoneId.systemDefault()): TaskRow? 
         dueProp == null || dueAllDay -> "UTC"
         else -> dueZone(dueProp, floating)
     }
+    val startProp = todo.getProperty<DtStart<Temporal>>(Property.DTSTART).getOrNull()
+    val startDate = startProp?.date
+    val startAllDay = startDate is LocalDate
+    val start = startDate?.let { taskInstant(it, floating) }
     val status = todo.text(Property.STATUS)
     val completedProp = todo.getProperty<Completed>(Property.COMPLETED).getOrNull()
     val completed = status.equals("COMPLETED", ignoreCase = true) || completedProp != null
     val completedAt = completedProp?.date
-    val reminder = todo.alarms.mapNotNull { taskReminderMinutes(it, due, dueAllDay, floating) }.minOrNull()
+    val reminder = todo.alarms
+        .mapNotNull { taskReminderMinutes(it, due, dueAllDay, start, startAllDay, floating) }
+        .minOrNull()
     return TaskRow(
         uid = uid,
         title = todo.text(Property.SUMMARY).orEmpty(),
@@ -87,13 +97,15 @@ fun parseTask(ics: String, floating: ZoneId = ZoneId.systemDefault()): TaskRow? 
 
 /**
  * Serializes [row] as an iCalendar VTODO resource. Properties not managed by the app (priority, categories,
- * subtasks, recurrence, etc.) are carried over from [stored], the resource last downloaded or uploaded.
+ * subtasks, recurrence, recurrence overrides, unmapped alarms, VTIMEZONEs) are carried over from [stored].
  */
-fun toTaskICal(row: TaskRow, stored: String?): String {
-    val previous = stored?.let {
-        runCatching { CalendarBuilder().build(StringReader(it)).getComponents<VToDo>(Component.VTODO).firstOrNull() }.getOrNull()
-    }
-    val zones = mutableSetOf<String>()
+fun toTaskICal(row: TaskRow, stored: String?, floating: ZoneId = ZoneId.systemDefault()): String {
+    val storedCal = stored?.let { runCatching { CalendarBuilder().build(StringReader(it)) }.getOrNull() }
+    val storedTodos = storedCal?.getComponents<VToDo>(Component.VTODO).orEmpty()
+    val previous = storedTodos.firstOrNull { it.getProperty<Property>(Property.RECURRENCE_ID).isEmpty }
+        ?: storedTodos.firstOrNull()
+    val overrides = storedTodos.filter { it !== previous }
+
     val cal = Calendar()
     cal.add<Calendar>(ProdId("-//bornagojsic//Calendar//EN"))
     cal.add<Calendar>(ImmutableVersion.VERSION_2_0)
@@ -109,7 +121,7 @@ fun toTaskICal(row: TaskRow, stored: String?): String {
         val temporal: Temporal = when {
             row.dueAllDay -> dueInstant.atZone(ZoneOffset.UTC).toLocalDate()
             z.normalized() == ZoneOffset.UTC -> dueInstant
-            else -> dueInstant.atZone(z).also { zones += z.id }
+            else -> dueInstant.atZone(z)
         }
         todo.add<VToDo>(Due(temporal))
     }
@@ -123,27 +135,81 @@ fun toTaskICal(row: TaskRow, stored: String?): String {
     }
 
     previous?.propertyList?.all?.filter { it.name !in TASK_MAPPED }?.forEach { prop ->
+        // RFC 5545 §3.6.2 forbids DUE and DURATION in the same VTODO.
+        if (prop.name == Property.DURATION && row.due != null) return@forEach
         // Avoid writing a DTSTART after DUE, which strict CalDAV servers reject.
         if (prop.name == Property.DTSTART && row.due != null) {
-            val start = (prop as? net.fortuna.ical4j.model.property.DtStart<*>)?.date
-            if (start != null && taskInstant(start, ZoneId.systemDefault()).isAfter(row.due)) return@forEach
+            val start = (prop as? DtStart<*>)?.date
+            if (start != null && taskInstant(start, floating).isAfter(row.due)) return@forEach
         }
         todo.add<VToDo>(prop)
     }
 
-    if (row.due != null && row.reminderMinutes != null) {
-        val trigger = Trigger(ParameterList(listOf(Related.END)), Duration.ofMinutes(-row.reminderMinutes.toLong()))
-        val alarm = VAlarm().apply {
-            add<VAlarm>(trigger)
-            add<VAlarm>(Action(Action.VALUE_DISPLAY))
-            add<VAlarm>(Description(row.title.ifEmpty { "Reminder" }))
+    // Preserve unmapped alarms (e.g. EMAIL or undated start-relative alarms), and keep original display alarm when unchanged.
+    val prevDueProp = previous?.getProperty<Due<Temporal>>(Property.DUE)?.getOrNull()
+    val prevDueDate = prevDueProp?.date
+    val prevDueAllDay = prevDueDate is LocalDate
+    val prevDue = prevDueDate?.let { taskInstant(it, floating) }
+    val prevStartProp = previous?.getProperty<DtStart<Temporal>>(Property.DTSTART)?.getOrNull()
+    val prevStartDate = prevStartProp?.date
+    val prevStartAllDay = prevStartDate is LocalDate
+    val prevStart = prevStartDate?.let { taskInstant(it, floating) }
+    val prevParsedReminder = previous?.alarms
+        ?.mapNotNull { taskReminderMinutes(it, prevDue, prevDueAllDay, prevStart, prevStartAllDay, floating) }
+        ?.minOrNull()
+    val dueAndReminderUnchanged = previous != null &&
+        prevDue == row.due &&
+        prevDueAllDay == row.dueAllDay &&
+        prevParsedReminder == row.reminderMinutes
+
+    if (dueAndReminderUnchanged) {
+        previous.alarms.forEach { todo.add<VToDo>(it) }
+    } else {
+        previous?.alarms?.forEach { alarm ->
+            val mapped = taskReminderMinutes(alarm, prevDue, prevDueAllDay, prevStart, prevStartAllDay, floating) != null
+            if (!mapped) todo.add<VToDo>(alarm)
         }
-        todo.add<VToDo>(alarm)
+        if (row.due != null && row.reminderMinutes != null) {
+            val trigger = if (row.dueAllDay) {
+                // Date-only tasks anchor reminders at 09:00 local time; emit an absolute UTC trigger so all clients fire at the same instant.
+                val at = row.due.atZone(ZoneOffset.UTC).toLocalDate()
+                    .atTime(9, 0).atZone(floating).toInstant()
+                    .minusSeconds(row.reminderMinutes.toLong() * 60L)
+                Trigger(at)
+            } else {
+                Trigger(ParameterList(listOf(Related.END)), Duration.ofMinutes(-row.reminderMinutes.toLong()))
+            }
+            val alarm = VAlarm().apply {
+                add<VAlarm>(trigger)
+                add<VAlarm>(Action(Action.VALUE_DISPLAY))
+                add<VAlarm>(Description(row.title.ifEmpty { "Reminder" }))
+            }
+            todo.add<VToDo>(alarm)
+        }
     }
 
     cal.add<Calendar>(todo)
-    val registry = TimeZoneRegistryFactory.getInstance().createRegistry()
-    zones.forEach { id -> registry.getTimeZone(id)?.vTimeZone?.let { cal.add<Calendar>(it) } }
+    overrides.forEach { cal.add<Calendar>(it) }
+
+    // Retain VTIMEZONE definitions for every TZID referenced in the emitted calendar; generate only missing ones.
+    val referencedTzIds = buildSet {
+        fun collect(props: List<Property>) {
+            props.forEach { p -> p.getParameter<TzId>(Parameter.TZID).getOrNull()?.value?.let(::add) }
+        }
+        collect(todo.propertyList.all)
+        overrides.forEach { collect(it.propertyList.all) }
+    }
+    val storedZones = storedCal?.getComponents<VTimeZone>(Component.VTIMEZONE)
+        ?.associateBy { it.getProperty<Property>(Property.TZID).getOrNull()?.value }
+        .orEmpty()
+    val registry = if (referencedTzIds.any { it !in storedZones }) {
+        TimeZoneRegistryFactory.getInstance().createRegistry()
+    } else null
+    referencedTzIds.forEach { id ->
+        val existingTz = storedZones[id]
+        if (existingTz != null) cal.add<Calendar>(existingTz)
+        else registry?.getTimeZone(id)?.vTimeZone?.let { cal.add<Calendar>(it) }
+    }
     return cal.toString()
 }
 
@@ -162,15 +228,36 @@ private fun dueZone(due: Due<Temporal>, floating: ZoneId): String = when (val t 
     else -> "UTC"
 }
 
-private fun taskReminderMinutes(alarm: VAlarm, due: Instant?, dueAllDay: Boolean, floating: ZoneId): Int? {
+private fun taskReminderMinutes(
+    alarm: VAlarm,
+    due: Instant?,
+    dueAllDay: Boolean,
+    start: Instant?,
+    startAllDay: Boolean,
+    floating: ZoneId,
+): Int? {
+    val action = alarm.getProperty<Action>(Property.ACTION).getOrNull()?.value
+    if (action != null && !action.equals(Action.VALUE_DISPLAY, ignoreCase = true)) return null
+    val dueAnchor = due?.let {
+        if (dueAllDay) it.atZone(ZoneOffset.UTC).toLocalDate().atTime(9, 0).atZone(floating).toInstant() else it
+    } ?: return null
+
     val trigger = alarm.getProperty<Trigger>(Property.TRIGGER).getOrNull() ?: return null
     if (trigger.isAbsolute) {
         val at = trigger.date
-        val anchor = due ?: return null
-        val base = if (dueAllDay) anchor.atZone(ZoneOffset.UTC).toLocalDate().atTime(9, 0).atZone(floating).toInstant() else anchor
-        return Duration.between(at, base).toMinutes().toInt().takeIf { it >= 0 }
+        return Duration.between(at, dueAnchor).toMinutes().toInt().takeIf { it >= 0 }
     }
     val amount = trigger.duration ?: return null
-    val duration = if (amount is Period) Duration.ofDays(amount.days.toLong()) else Duration.from(amount)
-    return (-duration.toMinutes()).toInt().takeIf { it >= 0 }
+    val offset = if (amount is Period) Duration.ofDays(amount.days.toLong()) else Duration.from(amount)
+    val related = trigger.getParameter<Related>(Parameter.RELATED).getOrNull()
+    val useStart = related == Related.START || (related == null && start != null)
+    val triggerAt = if (useStart) {
+        val s = start ?: return null
+        val startBase = if (startAllDay) s.atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(floating).toInstant() else s
+        startBase.plus(offset)
+    } else {
+        val endBase = if (dueAllDay) due.atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(floating).toInstant() else due
+        endBase.plus(offset)
+    }
+    return Duration.between(triggerAt, dueAnchor).toMinutes().toInt().takeIf { it >= 0 }
 }

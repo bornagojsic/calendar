@@ -4,7 +4,6 @@ import android.text.format.DateFormat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -41,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -140,11 +142,13 @@ fun TaskCheckbox(
     color: Color,
     modifier: Modifier = Modifier,
     size: Dp = 18.dp,
+    label: String? = null,
     onToggle: (() -> Unit)? = null,
 ) {
+    val semMod = if (label != null) modifier.semantics { contentDescription = label } else modifier
     val boxMod = if (onToggle != null) {
-        modifier.clip(CircleShape).clickable(role = Role.Checkbox, onClick = onToggle)
-    } else modifier
+        semMod.clip(CircleShape).toggleable(value = completed, role = Role.Checkbox, onValueChange = { onToggle() })
+    } else semMod
     Box(boxMod, contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(size)) {
             val strokePx = (size.toPx() * 0.12f).coerceAtLeast(1.3.dp.toPx())
@@ -200,6 +204,7 @@ fun TaskChip(
             completed = task.completed,
             color = accent,
             size = if (compact) 9.dp else 11.dp,
+            label = task.label,
             onToggle = onToggle,
         )
         Spacer(Modifier.width(if (compact) 3.dp else 4.dp))

@@ -124,4 +124,24 @@ class TaskDomainTest {
         assertEquals(1, bars.single { it.item == BarItem.TaskBar(openTask) }.slot)
         assertEquals(2, bars.single { it.item == BarItem.TaskBar(doneTask) }.slot)
     }
+
+    @Test
+    fun taskDraftPreservesDueInstantAcrossTimeZones() {
+        val utcDue = Instant.parse("2026-12-07T14:00:00Z")
+        val utcTask = task(id = 7, due = utcDue, allDay = false).copy(zone = ZoneOffset.UTC)
+
+        val draft = TaskDraft.of(utcTask, displayZone = zone)
+        assertEquals(LocalDate.of(2026, 12, 7), draft.dueDate)
+        assertEquals(LocalTime.of(15, 0), draft.dueTime)
+
+        // Title-only edit must keep the exact UTC instant and zone.
+        val titleEdited = draft.copy(title = "Renamed")
+        assertEquals(utcDue, titleEdited.dueInstant())
+        assertEquals(ZoneOffset.UTC, titleEdited.effectiveZone())
+
+        // Changing due time converts in displayZone (Europe/Zagreb, UTC+1).
+        val timeEdited = draft.copy(dueTime = LocalTime.of(16, 0))
+        assertEquals(Instant.parse("2026-12-07T15:00:00Z"), timeEdited.dueInstant())
+        assertEquals(zone, timeEdited.effectiveZone())
+    }
 }

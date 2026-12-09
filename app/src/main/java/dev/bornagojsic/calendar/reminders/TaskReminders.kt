@@ -20,7 +20,6 @@ import dev.bornagojsic.calendar.sync.CalDavAccounts
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -31,26 +30,35 @@ private const val TASK_CHANNEL = "reminders"
 private const val ACTION_TASK_ALARM = "dev.bornagojsic.calendar.TASK_ALARM"
 private const val ACTION_TASK_COMPLETE = "dev.bornagojsic.calendar.TASK_COMPLETE"
 private const val ACTION_TASK_SNOOZE = "dev.bornagojsic.calendar.TASK_SNOOZE"
-private const val ACTION_TASK_SNOOZED = "dev.bornagojsic.calendar.TASK_SNOOZED"
 private const val EXTRA_TASK_SNOOZE = "task_snooze_minutes"
 private const val PREFS_NAME = "task_reminders"
 private const val KEY_WATERMARK = "watermark"
 
-/** Schedules the next due task reminder via [AlarmManager]. */
+/** Schedules the next due or snoozed task reminder via [AlarmManager] and clears stale notifications. */
 object TaskReminderScheduler {
     fun scheduleNext(context: Context) {
         val app = context.applicationContext
+        val store = TaskStore.get(app)
+        clearStaleNotifications(app, store)
         val am = app.getSystemService(AlarmManager::class.java)
         val pending = alarmPendingIntent(app)
         val now = System.currentTimeMillis()
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.contains(KEY_WATERMARK)) prefs.edit().putLong(KEY_WATERMARK, now).apply()
-        val watermark = prefs.getLong(KEY_WATERMARK, now)
+        val storedWatermark = if (prefs.contains(KEY_WATERMARK)) prefs.getLong(KEY_WATERMARK, now) else now
+        // Clamp watermark if the system clock jumped backward so future reminders aren't skipped.
+        val watermark = minOf(storedWatermark, now)
+        if (!prefs.contains(KEY_WATERMARK) || watermark != storedWatermark) {
+            prefs.edit().putLong(KEY_WATERMARK, watermark).apply()
+        }
         val zone = ZoneId.systemDefault()
-        val nextAt = TaskStore.get(app).tasksWithReminders()
+        val nextScheduled = store.tasksWithReminders()
             .mapNotNull { it.reminderAt(zone)?.toEpochMilli() }
             .filter { it > watermark }
             .minOrNull()
+        val nextSnoozed = store.snoozedTasks()
+            .map { it.second }
+            .minOrNull()
+        val nextAt = listOfNotNull(nextScheduled, nextSnoozed).minOrNull()
         if (nextAt == null) {
             am.cancel(pending)
             return
@@ -67,13 +75,25 @@ object TaskReminderScheduler {
         context.getSystemService(NotificationManager::class.java).cancel(taskTag(taskId), 0)
     }
 
+    /** Dismisses active task notifications whose tasks were completed, deleted, or removed with their account. */
+    private fun clearStaleNotifications(context: Context, store: TaskStore) {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.activeNotifications.forEach { sbn ->
+            val tag = sbn.tag ?: return@forEach
+            if (!tag.startsWith("task-")) return@forEach
+            val id = tag.removePrefix("task-").toLongOrNull() ?: return@forEach
+            val task = store.getTask(id)
+            if (task == null || task.completed) nm.cancel(tag, sbn.id)
+        }
+    }
+
     private fun alarmPendingIntent(context: Context): PendingIntent {
         val intent = Intent(ACTION_TASK_ALARM).setClass(context, TaskReminderReceiver::class.java)
         return PendingIntent.getBroadcast(context, 1001, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 }
 
-/** Handles scheduled task reminder alarms, Complete, and Snooze notification actions. */
+/** Handles scheduled/snoozed task reminder alarms, Complete, and Snooze notification actions. */
 class TaskReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
@@ -84,8 +104,7 @@ class TaskReminderReceiver : BroadcastReceiver() {
                     ACTION_TASK_ALARM -> fireDue(app)
                     ACTION_TASK_COMPLETE -> {
                         val id = intent.getLongExtra(EXTRA_TASK_ID, -1)
-                        if (id >= 0) {
-                            TaskStore.get(app).setCompletedSync(id, true)
+                        if (id >= 0 && TaskStore.get(app).setCompletedSync(id, true)) {
                             TaskReminderScheduler.cancelNotification(app, id)
                             CalDavAccounts(app).syncNow()
                             TaskReminderScheduler.scheduleNext(app)
@@ -96,20 +115,10 @@ class TaskReminderReceiver : BroadcastReceiver() {
                         if (id >= 0) {
                             TaskReminderScheduler.cancelNotification(app, id)
                             val minutes = intent.getIntExtra(EXTRA_TASK_SNOOZE, Prefs().snoozeMinutes)
-                            val am = app.getSystemService(AlarmManager::class.java)
                             val at = System.currentTimeMillis() + minutes * 60_000L
-                            val fire = taskBroadcast(app, ACTION_TASK_SNOOZED, id)
-                            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
-                                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, fire)
-                            } else {
-                                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, fire)
-                            }
+                            TaskStore.get(app).setSnoozedUntil(id, at)
+                            TaskReminderScheduler.scheduleNext(app)
                         }
-                    }
-                    ACTION_TASK_SNOOZED -> {
-                        val id = intent.getLongExtra(EXTRA_TASK_ID, -1)
-                        val task = if (id >= 0) TaskStore.get(app).getTask(id) else null
-                        if (task != null && !task.completed) notifyTask(app, task)
                     }
                 }
             } finally {
@@ -119,24 +128,41 @@ class TaskReminderReceiver : BroadcastReceiver() {
     }
 
     private fun fireDue(context: Context) {
+        val store = TaskStore.get(context)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
-        val watermark = prefs.getLong(KEY_WATERMARK, now - 60_000L)
+        val watermark = minOf(prefs.getLong(KEY_WATERMARK, now - 60_000L), now)
         val zone = ZoneId.systemDefault()
-        val due = TaskStore.get(context).tasksWithReminders().filter { task ->
-            val at = task.reminderAt(zone)?.toEpochMilli() ?: return@filter false
-            at in (watermark + 1)..now
+        val firedIds = mutableSetOf<Long>()
+
+        store.tasksWithReminders().forEach { task ->
+            val at = task.reminderAt(zone)?.toEpochMilli() ?: return@forEach
+            if (at in (watermark + 1)..now) {
+                firedIds += task.id
+                notifyTask(context, task)
+            }
+        }
+        store.snoozedTasks().forEach { (task, untilMillis) ->
+            if (untilMillis <= now) {
+                store.setSnoozedUntil(task.id, null)
+                if (task.id !in firedIds) notifyTask(context, task)
+            }
         }
         prefs.edit().putLong(KEY_WATERMARK, now).apply()
-        due.forEach { notifyTask(context, it) }
         TaskReminderScheduler.scheduleNext(context)
     }
 }
 
-/** Reschedules task reminders after device reboot. */
+/** Reschedules task reminders after device reboot, timezone change, or system clock change. */
 class TaskBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        when (intent.action) {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_TIMEZONE_CHANGED,
+            Intent.ACTION_TIME_CHANGED,
+            -> Unit
+            else -> return
+        }
         val app = context.applicationContext
         val pending = goAsync()
         thread {
@@ -192,15 +218,16 @@ private fun notifyTask(context: Context, task: Task) {
     } catch (_: IOException) {
         null
     } ?: Prefs().snoozeMinutes
-    val n = Notification.Builder(context, TASK_CHANNEL)
+    val builder = Notification.Builder(context, TASK_CHANNEL)
         .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(task.label)
         .setContentText(text)
         .setCategory(Notification.CATEGORY_REMINDER)
         .setContentIntent(tap)
         .setAutoCancel(true)
-        .addAction(Notification.Action.Builder(null, "Complete", taskBroadcast(context, ACTION_TASK_COMPLETE, task.id)).build())
-        .addAction(Notification.Action.Builder(null, snoozeLabel(snooze), taskBroadcast(context, ACTION_TASK_SNOOZE, task.id, snooze)).build())
-        .build()
-    nm.notify(taskTag(task.id), 0, n)
+    if (task.writable) {
+        builder.addAction(Notification.Action.Builder(null, "Complete", taskBroadcast(context, ACTION_TASK_COMPLETE, task.id)).build())
+    }
+    builder.addAction(Notification.Action.Builder(null, snoozeLabel(snooze), taskBroadcast(context, ACTION_TASK_SNOOZE, task.id, snooze)).build())
+    nm.notify(taskTag(task.id), 0, builder.build())
 }

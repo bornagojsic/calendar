@@ -366,6 +366,7 @@ private fun ScheduleTask(
             completed = task.completed,
             color = accent,
             size = 18.dp,
+            label = task.label,
             modifier = Modifier.size(24.dp),
             onToggle = if (task.writable) ({ onToggle(task) }) else null,
         )

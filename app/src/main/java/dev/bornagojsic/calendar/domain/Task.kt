@@ -82,28 +82,47 @@ data class TaskDraft(
     val zone: ZoneId = ZoneId.systemDefault(),
     /** Minutes before due (0 = at due time), or null. Ignored when [dueDate] is null. */
     val reminderMinutes: Int? = null,
+    /** Snapshot of the opened task's due instant/zone/date/time so unrelated edits never shift its deadline. */
+    val originalDue: Instant? = null,
+    val originalZone: ZoneId? = null,
+    val originalDueDate: LocalDate? = null,
+    val originalDueTime: LocalTime? = null,
 ) {
     val dueAllDay get() = dueDate != null && dueTime == null
 
+    private val dueUnchanged get() = originalDue != null && dueDate == originalDueDate && dueTime == originalDueTime
+
     fun dueInstant(): Instant? {
+        if (dueUnchanged) return originalDue
         val d = dueDate ?: return null
         return if (dueTime == null) d.atStartOfDay(ZoneOffset.UTC).toInstant()
         else LocalDateTime.of(d, dueTime).atZone(zone).toInstant()
     }
 
+    /** Zone to persist for a timed due instant; keeps the server's zone when the due date/time was not edited. */
+    fun effectiveZone(): ZoneId = if (dueUnchanged && originalZone != null) originalZone else zone
+
     val valid get() = title.isNotBlank()
 
     companion object {
-        fun of(task: Task, displayZone: ZoneId = ZoneId.systemDefault()): TaskDraft = TaskDraft(
-            id = task.id,
-            listId = task.listId,
-            title = task.title,
-            notes = task.notes,
-            dueDate = task.dueDate(displayZone),
-            dueTime = task.dueTime(displayZone),
-            zone = if (task.dueAllDay) displayZone else task.zone,
-            reminderMinutes = task.reminderMinutes,
-        )
+        fun of(task: Task, displayZone: ZoneId = ZoneId.systemDefault()): TaskDraft {
+            val d = task.dueDate(displayZone)
+            val t = task.dueTime(displayZone)
+            return TaskDraft(
+                id = task.id,
+                listId = task.listId,
+                title = task.title,
+                notes = task.notes,
+                dueDate = d,
+                dueTime = t,
+                zone = displayZone,
+                reminderMinutes = task.reminderMinutes,
+                originalDue = task.due,
+                originalZone = if (task.dueAllDay) ZoneOffset.UTC else task.zone,
+                originalDueDate = d,
+                originalDueTime = t,
+            )
+        }
     }
 }
 

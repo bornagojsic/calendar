@@ -28,9 +28,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -69,11 +71,16 @@ fun TasksView(
     }
     var completedExpanded by rememberSaveable { mutableStateOf(true) }
     val zone = ZoneId.systemDefault()
-    val now = Instant.now()
-    val today = LocalDate.now(zone)
+    val now by produceState(Instant.now()) {
+        while (true) {
+            delay(60_000)
+            value = Instant.now()
+        }
+    }
+    val today = now.atZone(zone).toLocalDate()
 
-    val overdue = remember(filtered, today) { filtered.filter { !it.completed && it.isOverdue(now, zone) } }
-    val upcoming = remember(filtered, today) { filtered.filter { !it.completed && it.due != null && !it.isOverdue(now, zone) } }
+    val overdue = remember(filtered, now) { filtered.filter { !it.completed && it.isOverdue(now, zone) } }
+    val upcoming = remember(filtered, now) { filtered.filter { !it.completed && it.due != null && !it.isOverdue(now, zone) } }
     val undated = remember(filtered) { filtered.filter { !it.completed && it.due == null } }
     val completed = remember(filtered) { filtered.filter { it.completed } }
 
@@ -222,6 +229,7 @@ private fun TaskListRow(
                 completed = task.completed,
                 color = accent,
                 size = 20.dp,
+                label = task.label,
                 modifier = Modifier.size(32.dp),
                 onToggle = if (task.writable) ({ onToggle(task) }) else null,
             )
