@@ -223,9 +223,11 @@ class TaskICalTest {
 
         val parsed = parseTask(stored, zagreb)!!
         assertEquals("Weekly report", parsed.title)
-        val out = toTaskICal(parsed.copy(title = "Weekly report v2"), stored, zagreb)
+        val out = toTaskICal(parsed.copy(uid = "moved-uid-2", title = "Weekly report v2"), stored, zagreb)
         assertTrue(out, "RECURRENCE-ID:20261214T100000Z" in out)
         assertTrue(out, "Weekly report (moved)" in out)
+        assertFalse(out, "UID:rec-1" in out)
+        assertEquals(2, Regex("UID:moved-uid-2").findAll(out).count())
     }
 
     @Test
@@ -255,7 +257,7 @@ class TaskICalTest {
     }
 
     @Test
-    fun dateOnlyReminderUsesConsistentNineAmUtcTrigger() {
+    fun dateOnlyReminderIsZoneIndependentAcrossDevices() {
         val row = TaskRow(
             uid = "date-rem",
             title = "Buy milk",
@@ -267,11 +269,66 @@ class TaskICalTest {
             completedAt = null,
             reminderMinutes = 0,
         )
-        // 09:00 Europe/Zagreb (UTC+1) = 08:00Z
         val out = toTaskICal(row, null, zagreb)
-        assertTrue(out, "20261207T080000Z" in out)
-        val parsed = parseTask(out, zagreb)!!
-        assertEquals(0, parsed.reminderMinutes)
+        assertTrue(out, "TRIGGER;RELATED=END:PT9H" in out)
+        // Parses identically on both Zagreb (UTC+1) and Tokyo (UTC+9) devices.
+        assertEquals(0, parseTask(out, zagreb)!!.reminderMinutes)
+        assertEquals(0, parseTask(out, ZoneId.of("Asia/Tokyo"))!!.reminderMinutes)
+    }
+
+    @Test
+    fun dropsOrphanedRelativeAlarmsWhenAnchorRemoved() {
+        val startOnly = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VTODO
+            UID:orphan-start
+            DTSTAMP:20261201T000000Z
+            DTSTART:20261210T120000Z
+            SUMMARY:Start only
+            BEGIN:VALARM
+            ACTION:DISPLAY
+            DESCRIPTION:Start only
+            TRIGGER:-PT10M
+            END:VALARM
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val parsedStart = parseTask(startOnly, zagreb)!!
+        // New due before DTSTART drops DTSTART, so the start-relative alarm must also be dropped.
+        val outStart = toTaskICal(
+            parsedStart.copy(due = Instant.parse("2026-12-08T09:00:00Z"), dueAllDay = false, zone = "UTC"),
+            startOnly,
+            zagreb,
+        )
+        assertFalse(outStart, "DTSTART:" in outStart)
+        assertFalse(outStart, "BEGIN:VALARM" in outStart)
+
+        val endEmail = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//test//EN
+            BEGIN:VTODO
+            UID:orphan-end
+            DTSTAMP:20261201T000000Z
+            DUE:20261210T120000Z
+            SUMMARY:Email alarm
+            BEGIN:VALARM
+            ACTION:EMAIL
+            DESCRIPTION:Email alarm
+            SUMMARY:Email alarm
+            TRIGGER;RELATED=END:-PT15M
+            END:VALARM
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val parsedEnd = parseTask(endEmail, zagreb)!!
+        // Clearing DUE removes the end anchor, so the END-relative EMAIL alarm must be dropped.
+        val outEnd = toTaskICal(parsedEnd.copy(due = null, dueAllDay = false), endEmail, zagreb)
+        assertFalse(outEnd, "BEGIN:VALARM" in outEnd)
     }
 
     @Test

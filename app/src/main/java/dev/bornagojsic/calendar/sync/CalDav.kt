@@ -342,21 +342,34 @@ class CalDavSync(
             etag = got.first ?: throw IOException("No ETag for $name")
         }
         if (rec.deleted) {
+            // Re-check move dependency at dispatch time in case a concurrent move turned a snapshotted row into a tombstone.
+            if (rec.deleteAfterTaskId != null && !store.isDeleteReady(rec.deleteAfterTaskId)) return
             if (name != null) {
-                // If deleted while its first PUT was in flight (uploaded == false), probe first to obtain an ETag if created.
-                val deleteEtag = etag ?: if (!uploaded) fetch(url, name)?.first else null
-                if (uploaded || deleteEtag != null) {
-                    val ifMatch = deleteEtag?.let { headersOf(HttpHeaders.IfMatch, QuotedStringUtils.asQuotedString(it)) }
-                    try {
-                        DavResource(client, member(url, name)).delete(ifMatch) {}
-                    } catch (_: NotFoundException) {
-                    } catch (_: PreconditionFailedException) {
-                        // Changed on the server since: server wins; restore the server's copy immediately.
-                        val got = fetch(url, name)
-                        if (got == null) store.hardDeleteTask(taskId)
-                        else parseTask(got.second)?.let { store.upsertSyncedTask(listId, name, got.first, got.second, it, force = true) }
+                val deleteEtag = if (uploaded) {
+                    etag
+                } else {
+                    // Deleted before first PUT was acknowledged: verify server copy still matches our attempted create.
+                    val got = fetch(url, name)
+                    if (got == null) {
+                        store.hardDeleteTask(taskId)
                         return
                     }
+                    if (!matchesAttemptedCreate(got.second, rec.rawIcs) || got.first == null) {
+                        parseTask(got.second)?.let { store.upsertSyncedTask(listId, name, got.first, got.second, it, force = true) }
+                        return
+                    }
+                    got.first
+                }
+                val ifMatch = deleteEtag?.let { headersOf(HttpHeaders.IfMatch, QuotedStringUtils.asQuotedString(it)) }
+                try {
+                    DavResource(client, member(url, name)).delete(ifMatch) {}
+                } catch (_: NotFoundException) {
+                } catch (_: PreconditionFailedException) {
+                    // Changed on the server since: server wins; restore the server's copy immediately.
+                    val got = fetch(url, name)
+                    if (got == null) store.hardDeleteTask(taskId)
+                    else parseTask(got.second)?.let { store.upsertSyncedTask(listId, name, got.first, got.second, it, force = true) }
+                    return
                 }
             }
             store.hardDeleteTask(taskId)
@@ -364,8 +377,9 @@ class CalDavSync(
         }
         val uid = rec.uid.ifBlank { UUID.randomUUID().toString() }
         val file = name ?: "$uid.ics"
-        if (name == null) store.setSyncId(taskId, file, uid)
         val ics = toTaskICal(rec.toRow(uid), rec.rawIcs)
+        // Persist sync_id, uid and attempted iCal before the first PUT so lost responses can verify or retry safely.
+        if (!uploaded) store.setPendingCreate(taskId, file, uid, ics)
         val (newEtag, newIcs) = try {
             val putEtag = DavResource(client, member(url, file)).put(
                 TextContent(ics, DavCalendar.MIME_ICALENDAR_UTF8), putPrecondition(uploaded, etag),
@@ -630,6 +644,20 @@ class CalDavSync(
     private fun deleteSeries(id: Long) {
         provider.delete(eventsUri, "${Events._ID} = ? OR ${Events.ORIGINAL_ID} = ?", arrayOf("$id", "$id"))
     }
+}
+
+private fun matchesAttemptedCreate(serverIcs: String, attemptedIcs: String?): Boolean {
+    if (attemptedIcs == null) return false
+    if (serverIcs == attemptedIcs) return true
+    val server = runCatching { parseTask(serverIcs) }.getOrNull() ?: return false
+    val attempted = runCatching { parseTask(attemptedIcs) }.getOrNull() ?: return false
+    return server.uid == attempted.uid &&
+        server.title == attempted.title &&
+        server.notes == attempted.notes &&
+        server.due == attempted.due &&
+        server.dueAllDay == attempted.dueAllDay &&
+        server.completed == attempted.completed &&
+        server.reminderMinutes == attempted.reminderMinutes
 }
 
 private fun member(collection: Url, name: String) = URLBuilder(collection).appendPathSegments(name).build()

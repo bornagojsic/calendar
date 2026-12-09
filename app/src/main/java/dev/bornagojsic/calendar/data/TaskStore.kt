@@ -194,6 +194,13 @@ class TaskStore private constructor(context: Context) {
                         if (existing.snoozedUntil == null) putNull("snoozed_until") else put("snoozed_until", existing.snoozedUntil)
                     }
                     val newId = db.insertOrThrow("tasks", null, values)
+                    // Retarget any earlier move tombstones waiting on this row so chained moves (A -> B -> C) wait for C.
+                    db.update(
+                        "tasks",
+                        ContentValues().apply { put("delete_after_task_id", newId) },
+                        "delete_after_task_id = ?",
+                        arrayOf("$id"),
+                    )
                     if (existing.mayExistOnServer) {
                         val updated = db.update(
                             "tasks",
@@ -217,6 +224,9 @@ class TaskStore private constructor(context: Context) {
                     db.endTransaction()
                 }
             } else {
+                val scheduleChanged = existing.due?.toEpochMilli() != dueMillis ||
+                    existing.dueAllDay != draft.dueAllDay ||
+                    existing.reminderMinutes != reminder
                 val values = ContentValues().apply {
                     put("title", draft.title.trim())
                     put("notes", draft.notes)
@@ -225,7 +235,7 @@ class TaskStore private constructor(context: Context) {
                     put("timezone", zoneId)
                     if (reminder == null) putNull("reminder_minutes") else put("reminder_minutes", reminder)
                     put("dirty", DIRTY_LOCAL)
-                    putNull("snoozed_until")
+                    if (scheduleChanged) putNull("snoozed_until")
                 }
                 val updated = db.update("tasks", values, "_id = ? AND deleted = 0", arrayOf("$id"))
                 if (updated == 0) throw IllegalStateException("Task no longer exists")
@@ -392,17 +402,25 @@ class TaskStore private constructor(context: Context) {
 
     fun getSyncRecord(taskId: Long): SyncTaskRecord? = querySyncRecord(taskId)
 
-    fun setSyncId(taskId: Long, syncId: String, uid: String) {
+    fun setPendingCreate(taskId: Long, syncId: String, uid: String, attemptedIcs: String) {
         val db = dbHelper.writableDatabase
         db.update(
             "tasks",
             ContentValues().apply {
                 put("sync_id", syncId)
                 put("uid", uid)
+                put("raw_ics", attemptedIcs)
             },
             "_id = ?",
             arrayOf("$taskId"),
         )
+    }
+
+    /** True if the destination task of a cross-list move has uploaded (or no longer exists locally). */
+    fun isDeleteReady(deleteAfterTaskId: Long): Boolean {
+        val db = dbHelper.readableDatabase
+        return db.query("tasks", arrayOf("uploaded"), "_id = ?", arrayOf("$deleteAfterTaskId"), null, null, null)
+            .use { !it.moveToFirst() || it.getInt(0) != 0 }
     }
 
     fun markUploaded(taskId: Long, syncId: String, uid: String, etag: String?, rawIcs: String) {

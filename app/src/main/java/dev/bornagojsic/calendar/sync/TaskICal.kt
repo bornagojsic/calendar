@@ -162,20 +162,22 @@ fun toTaskICal(row: TaskRow, stored: String?, floating: ZoneId = ZoneId.systemDe
         prevDueAllDay == row.dueAllDay &&
         prevParsedReminder == row.reminderMinutes
 
+    val hasStart = todo.getProperty<Property>(Property.DTSTART).isPresent
+    val hasEnd = todo.getProperty<Property>(Property.DUE).isPresent ||
+        (hasStart && todo.getProperty<Property>(Property.DURATION).isPresent)
+
     if (dueAndReminderUnchanged) {
-        previous.alarms.forEach { todo.add<VToDo>(it) }
+        previous.alarms.filter { hasValidAnchor(it, hasStart, hasEnd) }.forEach { todo.add<VToDo>(it) }
     } else {
         previous?.alarms?.forEach { alarm ->
             val mapped = taskReminderMinutes(alarm, prevDue, prevDueAllDay, prevStart, prevStartAllDay, floating) != null
-            if (!mapped) todo.add<VToDo>(alarm)
+            if (!mapped && hasValidAnchor(alarm, hasStart, hasEnd)) todo.add<VToDo>(alarm)
         }
         if (row.due != null && row.reminderMinutes != null) {
             val trigger = if (row.dueAllDay) {
-                // Date-only tasks anchor reminders at 09:00 local time; emit an absolute UTC trigger so all clients fire at the same instant.
-                val at = row.due.atZone(ZoneOffset.UTC).toLocalDate()
-                    .atTime(9, 0).atZone(floating).toInstant()
-                    .minusSeconds(row.reminderMinutes.toLong() * 60L)
-                Trigger(at)
+                // Date-only tasks anchor reminders at 09:00 local time: DUE (local midnight) + (9h - reminderMinutes).
+                // Relative offset stays timezone-independent across devices while matching local 09:00 everywhere.
+                Trigger(ParameterList(listOf(Related.END)), Duration.ofHours(9).minusMinutes(row.reminderMinutes.toLong()))
             } else {
                 Trigger(ParameterList(listOf(Related.END)), Duration.ofMinutes(-row.reminderMinutes.toLong()))
             }
@@ -189,7 +191,11 @@ fun toTaskICal(row: TaskRow, stored: String?, floating: ZoneId = ZoneId.systemDe
     }
 
     cal.add<Calendar>(todo)
-    overrides.forEach { cal.add<Calendar>(it) }
+    // Rewrite UID on every carried recurrence override so cross-list moves produce a single valid series.
+    overrides.forEach { override ->
+        override.replace<VToDo>(Uid(row.uid))
+        cal.add<Calendar>(override)
+    }
 
     // Retain VTIMEZONE definitions for every TZID referenced in the emitted calendar; generate only missing ones.
     val referencedTzIds = buildSet {
@@ -226,6 +232,13 @@ private fun dueZone(due: Due<Temporal>, floating: ZoneId): String = when (val t 
         .firstOrNull { runCatching { ZoneId.of(it) }.isSuccess } ?: "UTC"
     is LocalDateTime -> floating.id
     else -> "UTC"
+}
+
+private fun hasValidAnchor(alarm: VAlarm, hasStart: Boolean, hasEnd: Boolean): Boolean {
+    val trigger = alarm.getProperty<Trigger>(Property.TRIGGER).getOrNull() ?: return false
+    if (trigger.isAbsolute) return true
+    val related = trigger.getParameter<Related>(Parameter.RELATED).getOrNull()
+    return if (related == Related.END) hasEnd else hasStart
 }
 
 private fun taskReminderMinutes(
